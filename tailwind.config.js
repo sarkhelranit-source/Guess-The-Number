@@ -17,8 +17,8 @@ export default {
         'panel-bg': 'rgba(17, 24, 39, 0.65)',
       },
       fontFamily: {
-        'space': ['"Playfair Display"', 'serif'],
-        'inter': ['Inter', 'sans-serif'],
+        'space': ['Fredoka', 'sans-serif'],
+        'inter': ['Outfit', 'sans-serif'],
       },
       animation: {
         'float': 'float 6s ease-in-out infinite',

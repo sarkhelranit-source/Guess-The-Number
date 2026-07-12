@@ -239,13 +239,7 @@ export default function LandingPage({ onCreateRoom, onJoinRoom }) {
                 })}
               </motion.h1>
 
-              {/* Blinking cursor */}
-              <motion.span
-                className="inline-block w-[3px] h-8 md:h-10 bg-brand-primary ml-1 align-middle"
-                animate={titleDone ? { opacity: [1, 0] } : { opacity: 1 }}
-                transition={titleDone ? { duration: 0.6, repeat: 4, repeatType: 'reverse' } : {}}
-                style={{ display: titleDone ? 'none' : undefined }}
-              />
+
             </>
           )}
         </div>
