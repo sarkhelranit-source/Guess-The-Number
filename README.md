@@ -9,7 +9,11 @@ A real-time, browser-based multiplayer number guessing game powered by **React**
 - **Instant Multiplayer** — Create or join rooms using a 4-letter code. No accounts, no friction.
 - **3 Game Modes** — Race, Proximity Hints, and Elimination, each with distinct mechanics.
 - **Real-Time WebSockets** — Bidirectional communication via AWS API Gateway WebSocket API.
-- **Rich Animations** — GSAP floating numbers, Framer Motion page transitions, glassmorphism UI, and cinematic game-over reveals.
+- **Crack-the-Safe UI** — A working combination dial with 100 positions, a live 1–100 range strip, sliding bolts, and a vault door that swings open on the number.
+- **Built for Phones** — Spin the dial or use the built-in keypad (no system keyboard), with vibration on Android and layouts for small, tall, and landscape screens.
+- **Invite Links** — Share `?room=ABCD` links that open the join screen with the code filled in.
+- **Reactions & Recaps** — Quick in-game reactions, and a replay of how the number was closed in on.
+- **Automatic Reconnect** — Dropped connections (like switching apps on a phone) rejoin the room on their own.
 - **Lobby System** — Host controls for mode selection, in-lobby rules modals, and player management.
 - **Rematch & Replay** — Play again instantly or return to the lobby to switch modes.
 
@@ -34,7 +38,7 @@ All players guess **simultaneously**. Everyone shares the same secret number. Hi
 Players must deduce the answer by cross-referencing everyone's temperature hints — a multiplayer logic puzzle.
 
 ### 💀 Elimination
-Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated. Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
+Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated (as is anyone who disconnected without guessing). Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
 
 ---
 
@@ -51,8 +55,8 @@ Each round, every player makes **one blind guess** — no hints during the round
 | **React 18** | UI framework |
 | **Vite 5** | Build tool & dev server |
 | **Tailwind CSS 3** | Utility-first styling |
-| **Framer Motion** | Page transitions & micro-animations |
-| **GSAP** | Landing page floating number animations |
+| **Framer Motion** | Dial physics & micro-animations |
+| **Web Audio API** | Synthesized sound effects, no audio files |
 | **DOMPurify** | XSS sanitization for user-generated content |
 
 ### Backend
@@ -103,6 +107,9 @@ Each round, every player makes **one blind guess** — no hints during the round
    ```
 
 5. Open your browser to `http://localhost:5173` and start playing!
+
+#### Playing locally without AWS
+`npm run dev:server` runs the real Lambda handlers on your machine, with in-memory stand-ins for DynamoDB and API Gateway. Put `VITE_WS_URL=ws://localhost:3001` in `.env`, then run `npm run dev` in a second terminal. Run the backend tests with `npm test`.
 
 ---
 

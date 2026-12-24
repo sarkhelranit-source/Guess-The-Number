@@ -1,305 +1,210 @@
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { playGuessSubmit, playError, playClick } from '../services/soundManager';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import Dial from './ui/Dial';
+import Keypad from './ui/Keypad';
+import RangeStrip from './ui/RangeStrip';
+import ConfirmButton from './ui/ConfirmButton';
+import SoundToggle from './ui/SoundToggle';
+import { PlayerTag } from './ui/Nameplate';
+import { ReactionButton } from './ui/Reactions';
+import { DialIcon, Down, Exit, Pad, Up } from './ui/icons';
+import { HEATS, openRange, typeDigit } from '../lib/guesses';
+import { modeById } from '../lib/modes';
+import { buzz } from '../lib/haptics';
+import { playAlarm, playBolt, playClick, playGuessSubmit, playHeat, playHigher, playLower } from '../services/soundManager';
 
-// ── Deterministic gradient avatar (same as Lobby) ───
-function nameToGradient(name) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = name.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  const h1 = Math.abs(hash % 360);
-  const h2 = (h1 + 60 + (hash % 60)) % 360;
-  return `linear-gradient(135deg, hsl(${h1}, 75%, 55%), hsl(${h2}, 80%, 45%))`;
-}
+const names = (list) => (list.length > 2 ? `${list.length} players` : list.join(' and '));
 
-export default function GamePhase({ gameState, myNickname, onGuess, lastHint, roundResults, onLeave }) {
-  const [guess, setGuess] = useState('');
-  const [isShaking, setIsShaking] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
+/** Guesses drop in, then the number shows, then the verdict. Fits the server's 5 s pause. */
+function RoundReveal({ results, me }) {
+  const { target, guesses, eliminated, isTiebreaker } = results;
+  const [verdict, setVerdict] = useState(false);
+  const sorted = useMemo(() => [...guesses].sort((a, b) => a.diff - b.diff), [guesses]);
 
   useEffect(() => {
-    const checkMobile = () => {
-      setIsMobile(window.innerWidth < 768);
-    };
-    checkMobile();
-    window.addEventListener('resize', checkMobile);
-    return () => window.removeEventListener('resize', checkMobile);
-  }, []);
+    playBolt();
+    const timer = setTimeout(() => {
+      setVerdict(true);
+      if (eliminated.length) { playAlarm(); buzz(eliminated.includes(me) ? 'alarm' : 'hint'); }
+    }, 1900);
+    return () => clearTimeout(timer);
+  }, [eliminated, me]);
 
-  const isElimination = gameState.gameMode === 'elimination';
-  const isEliminated = isElimination && gameState.eliminated?.includes(myNickname);
-  const hasGuessedThisRound = isElimination && gameState.roundGuesses?.[myNickname] !== undefined;
+  const out = verdict ? eliminated : [];
+  return (
+    <motion.div role="dialog" aria-label="Round results" className="fixed inset-0 z-30 bg-enamel-deep overflow-y-auto grid place-items-center screen"
+      initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+      <div className="w-full max-w-xl">
+        <p className="text-xl">The number was</p>
+        <motion.p className="font-plate font-bold text-8xl leading-none mb-5" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 1.2, type: 'spring', stiffness: 300, damping: 18 }}>{target}</motion.p>
+        <RangeStrip height={52} target={target} targetDelay={1.2} dropDelay={0.15}
+          marks={sorted.map((g) => ({ id: g.name, n: g.guess, color: out.includes(g.name) ? HEATS.boiling.color : '#C5CCC6' }))}
+          label={`Number ${target}. ${sorted.map((g) => `${g.name} guessed ${g.guess}`).join(', ')}`} />
+        <ul className="mt-5 grid gap-1.5">
+          {sorted.map((g) => (
+            <li key={g.name} className={`flex items-baseline gap-3 rounded px-3 py-1.5 font-plate font-semibold text-xl transition-colors ${out.includes(g.name) ? 'bg-alarm-light text-dial' : 'bg-enamel'}`}>
+              <span className="truncate">{g.name}{g.name === me && ' (you)'}</span>
+              <span className="ml-auto">{g.guess}</span>
+              <span className="w-20 text-right">{g.diff === 0 ? 'exact' : `${g.diff} away`}</span>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-5 min-h-[2.5em] font-plate font-bold text-2xl" aria-live="assertive">
+          {verdict && (eliminated.length ? `${names(eliminated)} ${eliminated.length === 1 ? 'is' : 'are'} out.${isTiebreaker ? ' Everyone else tied.' : ''}`
+            : isTiebreaker ? 'A dead tie. Nobody is out, so go again.' : 'Nobody is out.')}
+        </p>
+      </div>
+    </motion.div>
+  );
+}
 
-  let isMyTurn = true;
-  if (gameState.gameMode === 'proximity') {
-    isMyTurn = gameState.players[gameState.currentTurnIndex]?.name === myNickname;
-  } else if (isElimination) {
-    isMyTurn = !isEliminated && !hasGuessedThisRound;
+/** The latest news, big enough to read at a glance. */
+function Hint({ mode, last, me, turnName, myTurn, locked, waitingFor, out }) {
+  if (mode === 'elimination') {
+    if (out) return "You're out. Watch how it ends.";
+    if (locked) return waitingFor.length ? `Locked in. Waiting for ${names(waitingFor)}.` : 'Locked in.';
+    return 'One blind guess. Furthest from the number is out.';
   }
-  
-  const handleGuess = (e) => {
-    e.preventDefault();
-    const num = parseInt(guess);
-    if (isNaN(num)) {
-      triggerShake();
-      playError();
-      return;
+  if (mode === 'race') {
+    if (!last) return 'Pick a number and try it.';
+    const higher = last.hint === 'higher';
+    return (
+      <span className="inline-flex items-center gap-2 text-3xl">
+        <motion.span initial={{ y: higher ? 14 : -14 }} animate={{ y: 0 }} transition={{ type: 'spring', stiffness: 400, damping: 12 }} className="text-brass">{higher ? <Up size={30} /> : <Down size={30} />}</motion.span>
+        {higher ? 'Higher' : 'Lower'} than {last.guess}
+      </span>
+    );
+  }
+  const next = myTurn ? 'Your turn.' : `${turnName}'s turn.`;
+  if (!last) return `${next} ${myTurn ? 'Everyone will see how hot you are.' : ''}`;
+  return (
+    <span>
+      {last.name === me ? 'Your' : `${last.name}'s`} {last.guess} is{' '}
+      <span className="rounded px-1.5 text-dial" style={{ background: HEATS[last.heat].color }}>{HEATS[last.heat].word}</span>. {next}
+    </span>
+  );
+}
+
+export default function GamePhase({ gameState, me, log, submitting, localLock, roundResults, offline, onGuess, onReact, onLeave }) {
+  const mode = gameState.gameMode;
+  const [value, setValue] = useState(50);
+  const fresh = useRef(true); // the next digit starts a new number
+  const [pad, setPad] = useState(() => { try { return localStorage.getItem('gtn_pad') || 'dial'; } catch { return 'dial'; } });
+
+  const lockedNames = gameState.lockedPlayers; // undefined on older servers
+  const outNames = (mode === 'elimination' && gameState.eliminated) || [];
+  const out = outNames.includes(me);
+  const locked = mode === 'elimination' && (localLock || Boolean(lockedNames?.includes(me)));
+  const turnName = mode === 'proximity' ? gameState.players[gameState.currentTurnIndex]?.name : null;
+  const myTurn = mode === 'proximity' ? turnName === me : !out && !locked;
+  const blocked = !myTurn || offline || Boolean(roundResults) || gameState.status === 'finished';
+  const canSubmit = !blocked && !submitting && value !== null;
+  const waitingFor = gameState.players.filter((p) => !p.isDisconnected && p.name !== me && !outNames.includes(p.name) && !lockedNames?.includes(p.name)).map((p) => p.name);
+
+  const last = log[log.length - 1];
+  const { lo, hi } = mode === 'race' ? openRange(log) : { lo: 1, hi: 100 };
+  const marks = useMemo(() => (mode === 'proximity' ? log.map((g, i) => ({ id: i, n: g.guess, color: HEATS[g.heat].color })) : []), [mode, log]);
+
+  // Sound and buzz for whatever just happened
+  const heard = useRef(log.length);
+  useEffect(() => {
+    if (log.length > heard.current && last) {
+      if (last.heat) playHeat(last.heat);
+      else if (last.hint === 'higher') playHigher();
+      else if (last.hint === 'lower') playLower();
+      buzz('hint');
     }
+    heard.current = log.length;
+  }, [log, last]);
+  useEffect(() => { if (mode === 'proximity' && myTurn) buzz('lock'); }, [mode, myTurn]);
+
+  const turnTo = useCallback((n) => { fresh.current = true; setValue(n); }, []);
+  const nudge = useCallback((by) => { fresh.current = true; setValue((v) => Math.min(100, Math.max(1, (v ?? 50) + by))); }, []);
+  const digit = useCallback((d) => {
+    const startOver = fresh.current;
+    fresh.current = false;
+    setValue((v) => typeDigit(v, d, startOver));
+  }, []);
+  const erase = useCallback(() => { fresh.current = false; setValue((v) => (v >= 10 ? Math.floor(v / 10) : null)); }, []);
+  const clear = useCallback(() => setValue(null), []);
+  const submit = useCallback(() => {
+    if (!canSubmit) return;
     playGuessSubmit();
-    onGuess(num);
-    setGuess('');
+    buzz('lock');
+    fresh.current = true;
+    onGuess(value);
+  }, [canSubmit, onGuess, value]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (blocked || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (/^[0-9]$/.test(e.key)) digit(Number(e.key));
+      else if (e.key === 'Backspace') erase();
+      else if (e.key === 'ArrowUp' || e.key === 'ArrowRight') nudge(1);
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') nudge(-1);
+      else if (e.key === 'Enter' && !e.target.closest?.('button')) submit();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [blocked, digit, erase, nudge, submit]);
+
+  const swapPad = () => {
+    const next = pad === 'dial' ? 'keys' : 'dial';
+    playClick();
+    setPad(next);
+    try { localStorage.setItem('gtn_pad', next); } catch { /* storage blocked */ }
   };
 
-  const triggerShake = () => {
-    setIsShaking(true);
-    setTimeout(() => setIsShaking(false), 500);
-  };
-
-  const getStatusMessage = () => {
-    if (isElimination) {
-      if (isEliminated) return "You have been eliminated! 💀";
-      if (hasGuessedThisRound) return "Guess Locked In! Waiting for others... 🔒";
-      return "Make Your Blind Guess!";
-    }
-    if (gameState.gameMode === 'proximity') {
-      return isMyTurn ? "Your Turn!" : "Waiting for others...";
-    }
-    return "Make Your Guess!";
-  };
-
-  const panelVariants = {
-    initial: isMobile ? { opacity: 0 } : { opacity: 0, scale: 0.92 },
-    animate: isMobile ? { opacity: 1 } : { opacity: 1, scale: 1 },
-    exit: isMobile ? { opacity: 0 } : { opacity: 0, y: -50 },
-  };
+  const action = out ? 'Out' : locked ? 'Locked in' : mode === 'proximity' && !myTurn ? 'Wait' : submitting ? 'Trying…' : `Try ${value ?? ''}`;
 
   return (
-    <div className="min-h-screen w-full flex flex-col items-start justify-start pt-6 pb-6 md:items-center md:justify-center md:p-4 relative bg-transparent overflow-y-auto">
-      
-      {/* Round Results Overlay for Elimination Mode */}
-      <AnimatePresence>
-        {roundResults && (
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="absolute inset-0 z-50 flex items-center justify-center bg-dark-bg/80 backdrop-blur-sm"
-          >
-            <motion.div 
-              initial={{ scale: 0.85, y: 40 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.85, y: -40 }}
-              className="glass-panel max-w-lg w-full text-center mx-4"
-            >
-              <h2 className="text-3xl md:text-4xl font-space font-bold text-white mb-2">Round Over!</h2>
-              <p className="text-lg text-gray-300 mb-6 font-inter">
-                The target number was <span className="text-brand-secondary font-space font-bold text-2xl neon-text-secondary">{roundResults.target}</span>
-              </p>
-              
-              <div className="space-y-2 text-left mb-6">
-                {roundResults.guesses.sort((a,b) => a.diff - b.diff).map((g, i) => (
-                  <div key={i} className="flex justify-between items-center bg-dark-surface/60 p-3 rounded-lg border border-white/[0.06]">
-                    <div className="flex items-center gap-2.5">
-                      <div
-                        className="w-7 h-7 rounded-full flex items-center justify-center text-white font-space font-bold text-xs"
-                        style={{ background: nameToGradient(g.name) }}
-                      >
-                        {g.name.charAt(0).toUpperCase()}
-                      </div>
-                      <span className="font-space font-bold text-white">{g.name}</span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-white font-inter">Guessed {g.guess}</span>
-                      <span className="text-sm text-gray-500 ml-2 font-inter">(off by {g.diff})</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+    <main className="screen game" data-pad={pad}>
+      <header className="area-head flex items-center gap-2">
+        <h1 className="text-2xl lg:text-4xl mr-auto">{modeById(mode).name}</h1>
+        {lockedNames && <ReactionButton onReact={onReact} />}
+        <SoundToggle />
+        <ConfirmButton className="btn-quiet btn-icon" armedClassName="!w-auto !px-3 !bg-alarm-light !text-dial" confirm="Leave?" aria-label="Leave game" onConfirm={onLeave}><Exit /></ConfirmButton>
+      </header>
 
-              {roundResults.isTiebreaker ? (
-                <div className="bg-brand-gold/10 text-brand-gold font-space font-bold p-4 rounded-xl border border-brand-gold/30 neon-text-gold">
-                  IT'S A TIE! No one was eliminated. Starting a tiebreaker round!
-                </div>
-              ) : (
-                <div className="bg-red-500/10 text-red-400 font-space font-bold p-4 rounded-xl border border-red-500/30">
-                  {roundResults.eliminated.join(', ')} {roundResults.eliminated.length === 1 ? 'was' : 'were'} furthest and got Eliminated! 💀
-                </div>
-              )}
-            </motion.div>
-          </motion.div>
+      <ul className="area-players flex gap-2 overflow-x-auto no-scrollbar pb-0.5 lg:flex-wrap lg:overflow-visible" aria-label="Players">
+        {gameState.players.map((p) => (
+          <PlayerTag key={p.name} name={p.name} isMe={p.name === me} away={p.isDisconnected} turn={mode === 'proximity' && p.name === turnName}
+            out={outNames.includes(p.name)}
+            lock={mode !== 'elimination' ? undefined : p.name === me ? locked : lockedNames ? lockedNames.includes(p.name) : undefined} />
+        ))}
+      </ul>
+
+      <div className="area-strip"><RangeStrip lo={lo} hi={hi} marks={marks} pick={value} /></div>
+
+      <div className="area-hint min-h-[2.75rem] flex flex-col justify-center gap-2 min-w-0">
+        <p className="font-plate font-semibold text-xl lg:text-2xl leading-tight" aria-live="polite">
+          <Hint mode={mode} last={last} me={me} turnName={turnName} myTurn={myTurn} locked={locked} waitingFor={waitingFor} out={out} />
+        </p>
+        {mode !== 'elimination' && log.length > 1 && (
+          <ol className="game-tape flex gap-3 overflow-x-auto no-scrollbar font-plate font-semibold text-base leading-none" aria-label="Earlier guesses, newest first">
+            {log.slice(0, -1).map((g, i) => (
+              <li key={i} className="flex-none flex items-center gap-1.5">
+                {g.heat ? <><span className="w-3 h-3 rounded-sm" style={{ background: HEATS[g.heat].color }} />{g.guess} {HEATS[g.heat].word}</>
+                  : <>{g.guess} {g.hint === 'higher' ? <Up size={15} /> : <Down size={15} />}<span className="sr-only">{g.hint}</span></>}
+              </li>
+            )).reverse()}
+          </ol>
         )}
-      </AnimatePresence>
+      </div>
 
-      <motion.div
-        variants={panelVariants}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        transition={{ duration: isMobile ? 0.2 : 0.4 }}
-        className="glass-panel w-full max-w-4xl grid md:grid-cols-2 gap-6 md:gap-8 p-4 sm:p-6 md:p-8 z-10"
-      >
-        {/* Left Col: Game Info & Input */}
-        <div className="flex flex-col items-center text-center md:border-r border-white/[0.06] md:pr-8">
-          <div className="mb-6">
-            <span className="inline-block text-brand-accent font-space font-bold text-xs tracking-[0.2em] uppercase bg-brand-accent/10 px-3 py-1 rounded-full border border-brand-accent/20 mb-3">
-              {gameState.gameMode === 'proximity' && '🌡️ '}
-              {gameState.gameMode === 'race' && '🏎️ '}
-              {gameState.gameMode === 'elimination' && '💀 '}
-              {gameState.gameMode} MODE
-            </span>
-            <h2 className="text-2xl md:text-3xl font-space font-bold text-brand-primary neon-text-primary mt-2">
-              {getStatusMessage()}
-            </h2>
-          </div>
+      <div className="area-dial dial-slot"><Dial value={value} onChange={turnTo} disabled={blocked} lo={lo} hi={hi} marks={marks} label="Your guess" /></div>
+      <div className="area-keys min-h-0"><Keypad onDigit={digit} onErase={erase} onClear={clear} disabled={blocked} /></div>
 
-          <p className="text-gray-400 mb-8 font-inter text-sm leading-relaxed max-w-xs">
-            {isElimination 
-              ? "Guess the hidden number between 1 and 100! You only get ONE blind guess per round. The furthest guesser is eliminated."
-              : "Guess the hidden number between 1 and 100!"}
-          </p>
+      <div className="area-act flex gap-2 pb-1">
+        <button type="button" className="btn btn-quiet pad-toggle !w-14 !px-0 min-h-[56px]" aria-label={pad === 'dial' ? 'Use keypad' : 'Use dial'} onClick={swapPad}>{pad === 'dial' ? <Pad /> : <DialIcon />}</button>
+        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One lower" disabled={blocked || value === 1} onClick={() => { playClick(); nudge(-1); }}>−1</button>
+        <button type="button" className="btn btn-brass flex-1 min-h-[56px] !px-2 !text-2xl" disabled={!canSubmit} onClick={submit}>{action}</button>
+        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One higher" disabled={blocked || value === 100} onClick={() => { playClick(); nudge(1); }}>+1</button>
+      </div>
 
-          <form onSubmit={handleGuess} className="flex flex-col gap-4 w-full max-w-sm">
-            <motion.div animate={isShaking ? { x: [-10, 10, -10, 10, 0] } : {}} transition={{ duration: 0.4 }}>
-              <input
-                type="number"
-                className={`input-field text-center text-3xl py-4 font-space font-bold ${!isMyTurn ? 'opacity-40 cursor-not-allowed' : ''}`}
-                value={guess}
-                onChange={(e) => setGuess(e.target.value)}
-                placeholder="?"
-                disabled={!isMyTurn}
-                autoFocus={isMyTurn && !isMobile}
-              />
-            </motion.div>
-            
-            <motion.button
-              type="submit"
-              className="primary-btn py-4 text-base font-space disabled:opacity-40 disabled:cursor-not-allowed"
-              disabled={guess === '' || !isMyTurn}
-              whileHover={guess && isMyTurn && !isMobile ? { scale: 1.02 } : {}}
-              whileTap={guess && isMyTurn ? { scale: 0.98 } : {}}
-            >
-              Submit Guess
-            </motion.button>
-          </form>
-
-          <div className="h-12 mt-6 flex items-center justify-center">
-            <AnimatePresence mode="wait">
-              {lastHint && !isElimination && (
-                <motion.p
-                  key={lastHint}
-                  initial={{ opacity: 0, y: 10, scale: 0.9 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -10 }}
-                  className="font-space font-bold text-brand-secondary text-xl neon-text-secondary"
-                >
-                  {lastHint}
-                </motion.p>
-              )}
-            </AnimatePresence>
-          </div>
-        </div>
-
-        {/* Right Col: Feed & Status */}
-        <div className="flex flex-col">
-          <div className="flex justify-between items-center border-b border-white/[0.06] pb-2 mb-4">
-            <h3 className="text-base font-space font-bold text-white">Players</h3>
-            <button 
-              onClick={() => { playClick(); onLeave(); }} 
-              className="text-[10px] bg-red-500/10 text-red-400 hover:bg-red-500/20 hover:text-red-300 border border-red-500/20 px-2.5 py-1 rounded-md transition-colors uppercase tracking-widest font-space font-bold"
-            >
-              Leave Game
-            </button>
-          </div>
-          <div className="flex flex-col gap-2.5 mb-6">
-            <AnimatePresence>
-            {gameState.players.map((p, i) => {
-              const isCurrentTurn = gameState.gameMode === 'proximity' && i === gameState.currentTurnIndex;
-              const isPlayerEliminated = isElimination && gameState.eliminated?.includes(p.name);
-              const hasPlayerGuessed = isElimination && gameState.roundGuesses?.[p.name] !== undefined;
-              const isDisconnected = p.isDisconnected;
-
-              if (isDisconnected) return null;
-
-              return (
-                <motion.div
-                  key={p.name}
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.95 }}
-                  layout={!isMobile}
-                  className={`flex items-center gap-3 p-3 rounded-xl border transition-all ${
-                    isCurrentTurn && !isDisconnected
-                      ? 'bg-brand-primary/10 border-brand-primary/40'
-                      : 'bg-dark-surface/40 border-white/[0.06]'
-                  } ${(isPlayerEliminated || isDisconnected) ? 'opacity-40 grayscale' : ''}`}
-                >
-                  <div className="relative">
-                    <div
-                      className={`w-9 h-9 rounded-full flex items-center justify-center font-space font-bold text-sm text-white ${
-                        isPlayerEliminated ? '' : ''
-                      }`}
-                      style={{
-                        background: isPlayerEliminated
-                          ? 'linear-gradient(135deg, #4b5563, #374151)'
-                          : nameToGradient(p.name)
-                      }}
-                    >
-                      {p.name.charAt(0).toUpperCase()}
-                    </div>
-                    {!isPlayerEliminated && (
-                      <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-dark-bg" />
-                    )}
-                  </div>
-                  <span className={`text-sm font-inter font-medium ${(isPlayerEliminated || isDisconnected) ? 'text-gray-600' : 'text-white'} ${isPlayerEliminated ? 'line-through' : ''}`}>
-                    {p.name} {p.name === myNickname ? '(You)' : ''}
-                  </span>
-                  
-                  {isDisconnected && (
-                    <span className="ml-auto text-[10px] bg-red-500/15 border border-red-500/30 text-red-400 px-2 py-0.5 rounded-md font-space font-bold uppercase">
-                      Offline
-                    </span>
-                  )}
-                  {isPlayerEliminated && !isDisconnected && (
-                    <span className="ml-auto text-[10px] text-red-500 font-space font-bold uppercase tracking-widest">💀 Dead</span>
-                  )}
-                  {isElimination && !isPlayerEliminated && hasPlayerGuessed && !isDisconnected && (
-                    <span className="ml-auto text-[10px] text-brand-secondary font-space font-bold uppercase tracking-widest">🔒 Locked</span>
-                  )}
-                  {isElimination && !isPlayerEliminated && !hasPlayerGuessed && !isDisconnected && (
-                    <span className="ml-auto text-[10px] text-gray-500 font-space font-bold uppercase tracking-widest animate-pulse">Thinking...</span>
-                  )}
-                  {gameState.gameMode === 'proximity' && isCurrentTurn && !isDisconnected && (
-                    <span className="ml-auto text-[10px] text-brand-primary font-space font-bold uppercase tracking-widest animate-pulse">Thinking...</span>
-                  )}
-                  {gameState.gameMode === 'race' && !isDisconnected && (
-                    <span className="ml-auto text-[10px] text-brand-accent font-space bg-brand-accent/10 px-2 py-0.5 rounded-md border border-brand-accent/20">Racing...</span>
-                  )}
-                </motion.div>
-              );
-            })}
-            </AnimatePresence>
-          </div>
-
-          {/* Live Feed for Proximity Mode */}
-          {gameState.gameMode === 'proximity' && (
-            <>
-              <h3 className="text-base font-space font-bold border-b border-white/[0.06] pb-2 mb-4 text-white">Live Feed</h3>
-              <div className="flex-1 bg-dark-surface/30 rounded-xl p-4 overflow-y-auto max-h-48 space-y-2 border border-white/[0.06] flex flex-col-reverse">
-                {gameState.messages?.map((msg, i) => (
-                  <div key={i} className="text-sm font-inter">
-                    <span className="font-bold text-brand-secondary">{msg.nickname}: </span>
-                    <span className="text-gray-300">{msg.message}</span>
-                  </div>
-                ))}
-                {(!gameState.messages || gameState.messages.length === 0) && (
-                  <p className="text-gray-600 italic text-sm font-inter">No guesses yet...</p>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      </motion.div>
-    </div>
+      <AnimatePresence>{roundResults && <RoundReveal key="reveal" results={roundResults} me={me} />}</AnimatePresence>
+    </main>
   );
 }

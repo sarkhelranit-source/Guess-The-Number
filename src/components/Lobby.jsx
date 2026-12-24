@@ -1,372 +1,147 @@
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { playClick, playJoin } from '../services/soundManager';
+import { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import ConfirmButton from './ui/ConfirmButton';
+import RangeStrip from './ui/RangeStrip';
+import SoundToggle from './ui/SoundToggle';
+import { Check, Copy, Exit, Share } from './ui/icons';
+import { copyText, shareInvite } from '../lib/invite';
+import { HEATS } from '../lib/guesses';
+import { MODES, modeById } from '../lib/modes';
+import { buzz } from '../lib/haptics';
+import { playBolt, playClick, playJoin } from '../services/soundManager';
 
-// ── Deterministic gradient avatar from name ─────────
-function nameToGradient(name) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = name.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  const h1 = Math.abs(hash % 360);
-  const h2 = (h1 + 60 + (hash % 60)) % 360;
-  return `linear-gradient(135deg, hsl(${h1}, 75%, 55%), hsl(${h2}, 80%, 45%))`;
-}
+const STEEL = '#C5CCC6';
+const DEMOS = {
+  race: { lo: 31, hi: 58, pick: 47, label: 'Example: hints have narrowed the range to 31 to 58' },
+  proximity: {
+    marks: [['freezing', 12], ['warm', 50], ['boiling', 74]].map(([h, n]) => ({ n, color: HEATS[h].color, label: HEATS[h].word })),
+    label: 'Example: 12 was freezing, 50 was warm, 74 was boiling',
+  },
+  elimination: {
+    marks: [{ n: 20, color: HEATS.boiling.color, label: 'Out' }, { n: 58, color: STEEL, label: 'Safe' }, { n: 76, color: STEEL, label: 'Safe' }],
+    target: 66, label: 'Example: the number was 66, so the guess of 20 is out',
+  },
+};
 
-// ── Game mode config ────────────────────────────────
-const gameModes = [
-  {
-    id: 'PROXIMITY',
-    title: 'Proximity Hints',
-    icon: '🌡️',
-    desc: 'Turn-based guessing with temperature hints.',
-    fullRules: "Turn-based guessing. The game tells you how close a guess is based on temperature: 🌋 Boiling (within 5), 🔥 Hot (within 15), ☀️ Warm (within 30), 🧊 Cold (within 50), or ❄️ Freezing (more than 50 away).",
-    gradient: 'from-orange-500/20 to-red-500/20',
-  },
-  {
-    id: 'RACE',
-    title: 'Race',
-    icon: '🏎️',
-    desc: 'First to guess the number wins the round.',
-    fullRules: "Everyone races to guess the same hidden number at the same time. No turns! First to guess correctly wins instantly.",
-    gradient: 'from-brand-primary/20 to-brand-accent/20',
-  },
-  {
-    id: 'ELIMINATION',
-    title: 'Elimination',
-    icon: '💀',
-    desc: 'Slowest guesser is eliminated each round.',
-    fullRules: "Everyone guesses one number per round. The player whose guess is furthest from the secret number is eliminated. Last player standing wins.",
-    gradient: 'from-red-500/20 to-brand-secondary/20',
-  },
-];
-
-export default function Lobby({ players, roomId, isHost, gameMode: initialGameMode, setGameMode, onStartGame, onLeave, onKick, hostName }) {
-  const [localMode, setLocalMode] = useState(initialGameMode?.toLowerCase() || 'race');
-  const [infoMode, setInfoMode] = useState(null);
+export default function Lobby({ players, roomId, me, isHost, mode, status, onSetMode, onStart, onLeave, onKick, hostName, notify }) {
   const [copied, setCopied] = useState(false);
-  const [prevPlayerCount, setPrevPlayerCount] = useState(players.length);
-  const [isMobile, setIsMobile] = useState(false);
+  const present = players.filter((p) => !p.isDisconnected);
+  const count = useRef(present.length);
+  const active = modeById(mode);
+  const tooFew = mode === 'elimination' && present.length < 2;
 
   useEffect(() => {
-    const checkMobile = () => {
-      setIsMobile(window.innerWidth < 768);
-    };
-    checkMobile();
-    window.addEventListener('resize', checkMobile);
-    return () => window.removeEventListener('resize', checkMobile);
-  }, []);
+    if (present.length > count.current) { playJoin(); buzz('tap'); }
+    count.current = present.length;
+  }, [present.length]);
 
   useEffect(() => {
-    if (initialGameMode) setLocalMode(initialGameMode.toLowerCase());
-  }, [initialGameMode]);
+    if (!copied) return undefined;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
 
-  // Play sound when a new player joins
-  useEffect(() => {
-    if (players.length > prevPlayerCount) {
-      playJoin();
-    }
-    setPrevPlayerCount(players.length);
-  }, [players.length]);
-
-  const handleCopyRoomCode = async () => {
-    try {
-      await navigator.clipboard.writeText(roomId);
-      setCopied(true);
-      playClick();
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback for older browsers
-      const ta = document.createElement('textarea');
-      ta.value = roomId;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      setCopied(true);
-      playClick();
-      setTimeout(() => setCopied(false), 2000);
-    }
-  };
-
-  const handleSelectMode = (mode) => {
-    if (!isHost) return;
+  const copy = async () => {
     playClick();
-    setLocalMode(mode.id.toLowerCase());
-    if (setGameMode) setGameMode(mode.id.toLowerCase());
+    if (await copyText(roomId)) setCopied(true);
+    else notify("Couldn't copy the code. It's " + roomId, 'error');
   };
-
-  const panelVariants = {
-    initial: isMobile ? { opacity: 0 } : { opacity: 0, scale: 0.92, y: 30 },
-    animate: isMobile ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 },
-    exit: isMobile ? { opacity: 0 } : { opacity: 0, scale: 1.05 },
+  const share = async () => {
+    playClick();
+    const outcome = await shareInvite(roomId);
+    if (outcome === 'copied') notify('Invite link copied');
+    if (outcome === 'failed') notify("Couldn't copy the link. Share the code instead.", 'error');
+  };
+  const pick = (id) => {
+    if (!isHost || id === mode) return;
+    playBolt();
+    buzz('tap');
+    onSetMode(id);
   };
 
   return (
-    <div className="w-full min-h-screen flex items-start md:items-center justify-center p-4 md:p-6 pt-8 pb-8 md:py-6 bg-transparent relative overflow-y-auto">
-
-      <motion.div
-        className="glass-panel z-10 w-full max-w-4xl p-6 md:p-8"
-        variants={panelVariants}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        transition={{ duration: isMobile ? 0.2 : 0.5, ease: "easeOut" }}
-      >
-        {/* ── Header ─────────────────────────────── */}
-        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-8 gap-4 border-b border-white/[0.06] pb-6">
-          <div>
-            <h2 className="text-3xl md:text-4xl font-space font-bold text-white mb-1">
-              Game Lobby
-            </h2>
-            <p className="text-gray-500 font-inter text-sm">Waiting for players to join...</p>
-          </div>
-
-          {/* Room Code with Copy */}
-          <div className="flex flex-col items-end">
-            <p className="text-xs text-brand-accent uppercase tracking-[0.2em] font-bold font-space mb-1.5">
-              Room Code
-            </p>
-            <motion.button
-              onClick={handleCopyRoomCode}
-              className="group relative flex items-center gap-3 bg-dark-surface border border-white/10 hover:border-brand-primary/40 px-5 py-2.5 rounded-xl transition-all cursor-pointer"
-              whileHover={isMobile ? {} : { scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
-            >
-              <span className="text-3xl md:text-4xl font-space font-bold text-white tracking-[0.25em]">
-                {isMobile ? roomId : roomId.split('').map((char, i) => (
-                  <motion.span
-                    key={i}
-                    initial={{ opacity: 0, y: -10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: i * 0.08, duration: 0.3 }}
-                    className="inline-block"
-                  >
-                    {char}
-                  </motion.span>
-                ))}
-              </span>
-              <AnimatePresence mode="wait">
-                {copied ? (
-                  <motion.span
-                    key="check"
-                    initial={{ scale: 0 }}
-                    animate={{ scale: 1 }}
-                    exit={{ scale: 0 }}
-                    className="text-green-400 text-lg"
-                  >
-                    ✓
-                  </motion.span>
-                ) : (
-                  <motion.span
-                    key="copy"
-                    initial={{ scale: 0 }}
-                    animate={{ scale: 1 }}
-                    exit={{ scale: 0 }}
-                    className="text-gray-500 group-hover:text-brand-primary transition-colors text-sm"
-                  >
-                    📋
-                  </motion.span>
-                )}
-              </AnimatePresence>
-            </motion.button>
-            <AnimatePresence>
-              {copied && (
-                <motion.span
-                  initial={{ opacity: 0, y: -5 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0 }}
-                  className="text-xs text-green-400 font-inter mt-1"
-                >
-                  Copied to clipboard!
-                </motion.span>
-              )}
-            </AnimatePresence>
-          </div>
+    <main className="screen max-w-5xl mx-auto flex flex-col gap-6 !pb-0 lg:pt-8">
+      <header className="flex items-center justify-between gap-3">
+        <h1 className="text-3xl">Lobby</h1>
+        <div className="flex gap-2">
+          <SoundToggle />
+          <button type="button" className="btn btn-quiet btn-icon" aria-label="Leave room" onClick={() => { playClick(); onLeave(); }}><Exit /></button>
         </div>
+      </header>
 
-        {/* ── Main Content Grid ──────────────────── */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 md:gap-10">
-
-          {/* ── Players List ────────────────────── */}
-          <div>
-            <h3 className="text-lg font-space font-bold text-white mb-4 flex items-center gap-2.5">
-              Players
-              <span className="bg-brand-primary/15 text-brand-primary text-xs font-bold px-2.5 py-0.5 rounded-full border border-brand-primary/20">
-                {players.length}
-              </span>
-            </h3>
-            <ul className="space-y-2.5">
-              <AnimatePresence>
-                {players.map((player, index) => {
-                  if (player.isDisconnected) return null;
-                  return (
-                  <motion.li
-                    key={player.name}
-                    initial={isMobile ? { opacity: 0 } : { opacity: 0, x: -30, scale: 0.9 }}
-                    animate={{ opacity: 1, x: 0, scale: 1 }}
-                    exit={isMobile ? { opacity: 0 } : { opacity: 0, x: 30 }}
-                    transition={isMobile ? { duration: 0.15 } : { delay: index * 0.05, duration: 0.3 }}
-                    layout={!isMobile}
-                    className="flex items-center gap-3 bg-dark-surface/60 p-3 rounded-xl border transition-colors border-white/[0.06] hover:border-white/[0.12]"
-                  >
-                    {/* Gradient Avatar with Pulse Dot */}
-                    <div className="relative pulse-dot">
-                      <div
-                        className="w-10 h-10 rounded-full flex items-center justify-center text-white font-space font-bold text-base shadow-lg"
-                        style={{ background: nameToGradient(player.name) }}
-                      >
-                        {player.name.charAt(0).toUpperCase()}
-                      </div>
-                    </div>
-
-                    <span className="text-base text-white font-inter font-medium">
-                      {player.name}
-                    </span>
-
-                    {player.name === hostName ? (
-                      <motion.span
-                        initial={isMobile ? { opacity: 1 } : { scale: 0 }}
-                        animate={isMobile ? { opacity: 1 } : { scale: 1 }}
-                        className="ml-auto text-[10px] bg-brand-gold/15 border border-brand-gold/30 text-brand-gold px-2.5 py-1 rounded-md font-space font-bold tracking-wider uppercase"
-                      >
-                        👑 Host
-                      </motion.span>
-                    ) : (
-                      isHost && (
-                        <button
-                          onClick={() => { playClick(); onKick(player.name); }}
-                          className="ml-auto text-[10px] bg-red-500/10 text-red-400 hover:bg-red-500/20 hover:text-red-300 border border-red-500/20 px-2.5 py-1 rounded-md transition-colors font-space font-bold uppercase tracking-widest cursor-pointer"
-                        >
-                          Kick
-                        </button>
-                      )
-                    )}
-                  </motion.li>
-                )})}
-              </AnimatePresence>
-
-              {players.length === 0 && (
-                <div className="text-center p-8 bg-dark-surface/30 rounded-xl border border-dashed border-white/10 text-gray-500 italic font-inter text-sm">
-                  No players connected yet.
-                </div>
-              )}
-            </ul>
-          </div>
-
-          {/* ── Game Settings ────────────────────── */}
-          <div className="flex flex-col">
-            <h3 className="text-lg font-space font-bold text-white mb-4">Game Mode</h3>
-            <div className="space-y-3 mb-auto">
-              {gameModes.map((mode) => {
-                const isSelected = localMode === mode.id.toLowerCase();
-                return (
-                  <motion.div
-                    key={mode.id}
-                    onClick={() => handleSelectMode(mode)}
-                    whileHover={isHost && !isMobile ? { scale: 1.01 } : {}}
-                    whileTap={isHost ? { scale: 0.99 } : {}}
-                    className={`glow-card ${isSelected ? 'selected' : ''} w-full text-left p-4 ${
-                      !isHost ? 'opacity-75' : 'cursor-pointer'
-                    }`}
-                  >
-                    <div className="flex justify-between items-center mb-1.5">
-                      <h4 className={`text-base font-space font-bold flex items-center gap-2 ${
-                        isSelected ? 'text-brand-primary' : 'text-white'
-                      }`}>
-                        <span className="text-lg">{mode.icon}</span>
-                        {mode.title}
-                      </h4>
-                      <button
-                        type="button"
-                        onClick={(e) => { e.stopPropagation(); playClick(); setInfoMode(mode); }}
-                        className="text-[10px] bg-white/5 text-gray-400 px-2.5 py-1 rounded-md border border-white/10 hover:bg-brand-primary/20 hover:text-brand-primary hover:border-brand-primary/30 transition-all cursor-pointer font-space font-bold uppercase tracking-wider"
-                      >
-                        Rules
-                      </button>
-                    </div>
-                    <p className="text-sm text-gray-500 font-inter leading-relaxed">
-                      {mode.desc}
-                    </p>
-                    {isSelected && (
-                      <motion.div
-                        layoutId="mode-indicator"
-                        className="h-0.5 bg-gradient-to-r from-brand-primary to-brand-secondary rounded-full mt-3"
-                        transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-                      />
-                    )}
-                  </motion.div>
-                );
-              })}
-            </div>
-
-            {/* ── Action Buttons ──────────────────── */}
-            <div className="flex flex-col sm:flex-row gap-3 mt-8 pt-6 border-t border-white/[0.06]">
-              <motion.button
-                className="flex-1 py-3.5 rounded-xl border border-white/10 text-gray-400 hover:text-white hover:border-white/20 hover:bg-white/5 transition-all font-space font-medium text-sm"
-                onClick={() => { playClick(); onLeave(); }}
-                whileTap={{ scale: 0.97 }}
-              >
-                Leave Room
-              </motion.button>
-              {isHost ? (
-                <motion.button
-                  className="primary-btn flex-1 py-3.5 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
-                  onClick={() => { playClick(); onStartGame(); }}
-                  disabled={players.length < 1}
-                  whileHover={players.length >= 1 && !isMobile ? { scale: 1.02 } : {}}
-                  whileTap={players.length >= 1 ? { scale: 0.98 } : {}}
-                >
-                  🎮 Start Game
-                </motion.button>
-              ) : (
-                <div className="flex-1 flex items-center justify-center bg-dark-surface/40 rounded-xl border border-dashed border-white/10 text-gray-500 font-inter text-sm py-3.5">
-                  <span className="animate-pulse">Waiting for host...</span>
-                </div>
-              )}
-            </div>
-          </div>
+      <section aria-label="Room code" className="flex flex-col sm:flex-row sm:items-end gap-4">
+        <div className="grid grid-cols-4 gap-2 w-full sm:max-w-sm" role="img" aria-label={`Room code ${roomId.split('').join(' ')}`}>
+          {roomId.split('').map((char, i) => (
+            <span key={i} className="h-20 rounded-md bg-dial grid place-items-center overflow-hidden font-plate font-bold text-6xl" style={{ boxShadow: 'inset 0 0 0 2px #8B9791' }}>
+              <motion.span initial={{ y: 70 }} animate={{ y: 0 }} transition={{ delay: 0.1 + i * 0.09, type: 'spring', stiffness: 300, damping: 22 }}>{char}</motion.span>
+            </span>
+          ))}
         </div>
-      </motion.div>
+        <div className="flex gap-3 flex-1 sm:flex-none">
+          <button type="button" className="btn btn-steel flex-1" onClick={share}><Share /> Invite</button>
+          <button type="button" className="btn btn-quiet flex-1" onClick={copy}>{copied ? <><Check /> Copied</> : <><Copy /> Copy code</>}</button>
+        </div>
+      </section>
 
-      {/* ── Rules Modal ──────────────────────────── */}
-      <AnimatePresence>
-        {infoMode && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-            onClick={() => setInfoMode(null)}
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 30, scale: 0.92 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 20, scale: 0.95 }}
-              transition={{ duration: 0.3, ease: 'easeOut' }}
-              className="glass-panel max-w-md w-full"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center gap-3 mb-4">
-                <span className="text-3xl">{infoMode.icon}</span>
-                <h3 className="text-2xl font-space font-bold text-white">
-                  {infoMode.title}
-                </h3>
-              </div>
-              <p className="text-base text-gray-300 font-inter leading-relaxed mb-8">
-                {infoMode.fullRules}
-              </p>
-              <motion.button
-                className="primary-btn w-full py-3 text-base font-space"
-                onClick={() => setInfoMode(null)}
-                whileTap={{ scale: 0.98 }}
-              >
-                Got it!
-              </motion.button>
+      <div className="grid gap-8 lg:grid-cols-[1.25fr_1fr] lg:gap-12">
+        <section aria-labelledby="mode-title">
+          <h2 id="mode-title" className="text-2xl mb-3">{isHost ? 'Choose a mode' : `${hostName} is choosing the mode`}</h2>
+          <div role="radiogroup" aria-labelledby="mode-title" className="grid grid-cols-3 rounded-md bg-dial p-1" style={{ boxShadow: 'inset 0 0 0 1.5px #5C7A71' }}
+            onKeyDown={(e) => {
+              const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+              if (!step || !isHost) return;
+              e.preventDefault();
+              const next = (MODES.indexOf(active) + step + MODES.length) % MODES.length;
+              pick(MODES[next].id);
+              e.currentTarget.children[next].focus();
+            }}>
+            {MODES.map((m) => (
+              <button key={m.id} type="button" role="radio" aria-checked={m.id === mode} tabIndex={m.id === mode ? 0 : -1} disabled={!isHost}
+                className={`relative h-12 rounded font-plate font-bold text-lg min-[400px]:text-xl transition-colors ${m.id === mode ? 'text-dial' : 'text-lamp'} ${isHost ? '' : 'cursor-default'}`}
+                onClick={() => pick(m.id)}>
+                {m.id === mode && <motion.span layoutId="mode-bolt" className="absolute inset-0 rounded bg-brass" transition={{ type: 'spring', stiffness: 420, damping: 34 }} />}
+                <span className="relative">{m.name}</span>
+              </button>
+            ))}
+          </div>
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div key={mode} className="mt-5" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
+              <h3 className="text-xl mb-1">{active.summary}</h3>
+              <p className="max-w-[56ch] mb-4 lg:min-h-[4.5em]">{active.rules}</p>
+              <RangeStrip {...DEMOS[active.id]} dropDelay={0.15} targetDelay={0.7} />
             </motion.div>
-          </motion.div>
+          </AnimatePresence>
+        </section>
+
+        <section aria-labelledby="players-title">
+          <h2 id="players-title" className="text-2xl mb-3">{present.length === 1 ? '1 player' : `${present.length} players`}</h2>
+          <ul className="grid gap-2.5">
+            <AnimatePresence initial={false}>
+              {present.map((p) => (
+                <motion.li key={p.name} layout="position" className="nameplate h-14 pl-4 pr-1.5 text-2xl"
+                  initial={{ x: 60, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 60, opacity: 0 }} transition={{ type: 'spring', stiffness: 380, damping: 30 }}>
+                  <span className="truncate">{p.name}{p.name === me && ' (you)'}</span>
+                  {p.name === hostName && <span className="ml-auto mr-2 text-base font-bold bg-dial text-lamp rounded px-2 py-0.5">Host</span>}
+                  {isHost && p.name !== me && (
+                    <ConfirmButton className="ml-auto !min-h-[44px] !px-3 !text-lg hover:bg-steel-shade" armedClassName="bg-alarm-light" confirm="Remove?" aria-label={`Remove ${p.name}`} onConfirm={() => onKick(p.name)}>Remove</ConfirmButton>
+                  )}
+                </motion.li>
+              ))}
+            </AnimatePresence>
+          </ul>
+        </section>
+      </div>
+
+      <div className="sticky bottom-0 mt-auto -mx-4 px-4 pt-3 bg-enamel-deep border-t border-enamel-light lg:static lg:mt-2 lg:border-0" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
+        {isHost ? (
+          <>
+            {tooFew && <p className="text-center lg:text-left mb-2">Elimination needs at least 2 players.</p>}
+            <button type="button" className="btn btn-brass w-full lg:w-80 min-h-[56px] !text-2xl" disabled={tooFew} onClick={() => { playBolt(); buzz('lock'); onStart(); }}>Start game</button>
+          </>
+        ) : (
+          <p className="text-center lg:text-left text-lg min-h-[56px] flex items-center justify-center lg:justify-start">{status === 'finished' ? `${hostName} is still looking at the results.` : `Waiting for ${hostName} to start.`}</p>
         )}
-      </AnimatePresence>
-    </div>
+      </div>
+    </main>
   );
 }

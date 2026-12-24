@@ -1,407 +1,404 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { motion, MotionConfig } from 'framer-motion';
+import DOMPurify from 'dompurify';
 import LandingPage from './components/LandingPage';
 import Lobby from './components/Lobby';
 import GamePhase from './components/GamePhase';
 import ResultPhase from './components/ResultPhase';
+import Toast from './components/ui/Toast';
+import { ReactionLayer } from './components/ui/Reactions';
 import { wsService } from './services/websocket';
-import DOMPurify from 'dompurify';
+import { playPop } from './services/soundManager';
+import { mergeFeed } from './lib/guesses';
+import { codeFromUrl } from './lib/invite';
 
 const WS_URL = import.meta.env.VITE_WS_URL;
-if (!WS_URL) {
-  console.error("CRITICAL: VITE_WS_URL is not defined in environment variables!");
-}
+if (!WS_URL) console.error('CRITICAL: VITE_WS_URL is not defined in environment variables!');
+
+const SESSION_KEY = 'gtn_session';
+const LOG_KEY = 'gtn_log';
+const RETRY_DELAYS = [0, 1000, 2000, 4000, 8000, 8000];
+const REPLY_TIMEOUT = 3000;
+const JOIN_TIMEOUT = 10000;
+
+const read = (key) => { try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; } };
+const write = (key, value) => { try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* storage blocked */ } };
+const forget = (key) => { try { sessionStorage.removeItem(key); } catch { /* storage blocked */ } };
+const clean = (text) => DOMPurify.sanitize(text ?? '');
+const phaseFor = (status) => ({ playing: 'playing', finished: 'result' }[status] || 'lobby');
 
 class ErrorBoundary extends React.Component {
-  constructor(props) {
-    super(props);
-    this.state = { hasError: false, error: null, errorInfo: null };
-  }
+  state = { failed: false };
 
-  static getDerivedStateFromError(error) {
-    return { hasError: true };
-  }
+  static getDerivedStateFromError() { return { failed: true }; }
 
-  componentDidCatch(error, errorInfo) {
-    this.setState({ error, errorInfo });
-    console.error("ErrorBoundary caught an error", error, errorInfo);
-  }
+  componentDidCatch(error, info) { console.error('ErrorBoundary caught an error', error, info); }
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <div style={{ padding: 20, background: 'red', color: 'white', minHeight: '100vh' }}>
-          <h1>Something went wrong.</h1>
-          <pre style={{ whiteSpace: 'pre-wrap' }}>{this.state.error && this.state.error.toString()}</pre>
-          <pre style={{ whiteSpace: 'pre-wrap', fontSize: '12px' }}>{this.state.errorInfo && this.state.errorInfo.componentStack}</pre>
-        </div>
-      );
-    }
-    return this.props.children;
+    if (!this.state.failed) return this.props.children;
+    return (
+      <main className="screen grid place-content-center gap-4 text-center">
+        <h1 className="text-4xl">The game jammed</h1>
+        <p>Reload to get back to your room.</p>
+        <button type="button" className="btn btn-brass" onClick={() => window.location.reload()}>Reload</button>
+      </main>
+    );
   }
 }
 
-function App() {
+const NO_TARGET = { winner: '', target: null };
+
+function Game() {
+  // Opening an invite to a different room wins over resuming the old one
+  const [start] = useState(() => {
+    const invite = codeFromUrl(window.location.href);
+    const saved = read(SESSION_KEY);
+    const resume = saved?.sessionId && saved.roomId && saved.nickname && (!invite || invite === saved.roomId) ? saved : null;
+    return { invite, resume };
+  });
+
+  const [invite, setInvite] = useState(start.invite); // spent once a room has been entered
   const [phase, setPhase] = useState('landing'); // landing, lobby, playing, result
-  const [nickname, setNickname] = useState('');
-  const [roomId, setRoomId] = useState('');
-  const [gameState, setGameState] = useState(null);
-  const [error, setError] = useState('');
-  const [winner, setWinner] = useState('');
-  const [lastHint, setLastHint] = useState('');
-  const [selectedMode, setSelectedMode] = useState(''); // track mode selected by host
-  const [toastMessage, setToastMessage] = useState('');
+  const [session, setSession] = useState(start.resume); // { sessionId, roomId, nickname }
+  const [room, setRoom] = useState(null);
+  const [mode, setMode] = useState(''); // host's pick, ahead of the server's echo
+  const [busy, setBusy] = useState(Boolean(start.resume));
+  const [landingError, setLandingError] = useState('');
+  const [toast, setToast] = useState(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [log, setLog] = useState([]); // guesses (race, proximity) or round results (elimination)
+  const [submitting, setSubmitting] = useState(false);
+  const [localLock, setLocalLock] = useState(false);
   const [roundResults, setRoundResults] = useState(null);
-  const [lastTarget, setLastTarget] = useState(null);
+  const [outcome, setOutcome] = useState(NO_TARGET);
+  const [reactions, setReactions] = useState([]);
 
-  const [sessionId, setSessionId] = useState('');
-  const sessionIdRef = useRef('');
-  const nicknameRef = useRef('');
+  // Socket callbacks outlive renders, so they read the present through this
+  const now = useRef({});
+  Object.assign(now.current, { phase, session, room, busy });
+  const pendingGuess = useRef(null);
+  const attempt = useRef(null); // reconnect attempt number, or null
+  const timers = useRef({});
 
-  // Use refs to track state inside callbacks to avoid stale closures
-  const phaseRef = useRef(phase);
-  useEffect(() => { phaseRef.current = phase; }, [phase]);
-  useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
-  useEffect(() => { nicknameRef.current = nickname; }, [nickname]);
+  const later = useCallback((name, fn, ms) => {
+    clearTimeout(timers.current[name]);
+    timers.current[name] = setTimeout(fn, ms);
+  }, []);
+  const cancel = useCallback((...names) => names.forEach((n) => clearTimeout(timers.current[n])), []);
 
-  const isHost = gameState?.hostName === nickname;
+  const notify = useCallback((text, tone = 'info') => {
+    setToast({ id: Date.now(), text, tone });
+    later('toast', () => setToast(null), tone === 'error' ? 4500 : 3000);
+  }, [later]);
 
-  // Session recovery on mount
-  useEffect(() => {
-    const sessionStr = sessionStorage.getItem('gtn_session');
-    if (sessionStr) {
-      try {
-        const session = JSON.parse(sessionStr);
-        if (session.sessionId && session.roomId && session.nickname) {
-          setNickname(session.nickname);
-          setRoomId(session.roomId);
-          setSessionId(session.sessionId);
-          
-          wsService.connect(
-            WS_URL,
-            () => {
-              wsService.send({ 
-                action: 'reconnect', 
-                roomId: session.roomId, 
-                sessionId: session.sessionId 
-              });
-            },
-            (err) => {
-              console.error('Reconnect failed', err);
-              sessionStorage.removeItem('gtn_session');
-            },
-            () => {
-              if (phaseRef.current !== 'landing') {
-                setError('Disconnected from server.');
-                setPhase('landing');
-              }
-            }
-          );
-        }
-      } catch (e) {
-        sessionStorage.removeItem('gtn_session');
-      }
-    }
+  const goTo = useCallback((next) => {
+    now.current.phase = next;
+    setPhase(next);
   }, []);
 
-  // Subscribe to WebSocket events ONCE on mount
+  const saveSession = useCallback((next) => {
+    now.current.session = next;
+    setSession(next);
+    if (next?.roomId) write(SESSION_KEY, next);
+    else forget(SESSION_KEY);
+  }, []);
+
+  const resetGame = useCallback(() => {
+    cancel('round', 'result', 'reply');
+    pendingGuess.current = null;
+    setLog([]);
+    setSubmitting(false);
+    setLocalLock(false);
+    setRoundResults(null);
+    setOutcome(NO_TARGET);
+  }, [cancel]);
+
+  const exitToLanding = useCallback((message = '') => {
+    cancel('retry', 'join', 'grace');
+    attempt.current = null;
+    wsService.disconnect();
+    forget(LOG_KEY);
+    saveSession(null);
+    resetGame();
+    setReconnecting(false);
+    setBusy(false);
+    setRoom(null);
+    setMode('');
+    setLandingError(message);
+    goTo('landing');
+  }, [cancel, goTo, resetGame, saveSession]);
+
+  const settled = useCallback(() => { // the server has answered our guess
+    cancel('reply');
+    setSubmitting(false);
+  }, [cancel]);
+
+  // ── Staying connected ───────────────────────────
+  const reconnect = useCallback((n = 0) => {
+    if (n >= RETRY_DELAYS.length) {
+      exitToLanding("Couldn't get back to the room. Check your connection and join again.");
+      return;
+    }
+    attempt.current = n;
+    if (now.current.phase !== 'landing') setReconnecting(true);
+    const retry = () => { cancel('grace'); reconnect(n + 1); };
+    later('retry', () => {
+      wsService.connect(WS_URL, {
+        onOpen: () => {
+          const { roomId, sessionId } = now.current.session;
+          wsService.send({ action: 'reconnect', roomId, sessionId });
+          // Connected but no answer: drop it and try again
+          later('grace', () => { wsService.disconnect(); retry(); }, 6000);
+        },
+        onClose: retry,
+      });
+    }, RETRY_DELAYS[n]);
+  }, [cancel, exitToLanding, later]);
+
+  // Safe to call on every room message: true if it completed a reconnect
+  const reconnected = useCallback(() => {
+    if (attempt.current === null) return false;
+    attempt.current = null;
+    cancel('retry', 'grace');
+    setReconnecting(false);
+    setBusy(false);
+    settled();
+    return true;
+  }, [cancel, settled]);
+
+  const enter = useCallback((nickname, message) => {
+    const sessionId = crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36);
+    saveSession({ sessionId, nickname, roomId: '' });
+    setBusy(true);
+    setLandingError('');
+    const fail = () => {
+      cancel('join');
+      if (now.current.phase === 'landing') {
+        wsService.disconnect();
+        setBusy(false);
+        setLandingError("Couldn't reach the game server. Check your connection and try again.");
+      } else reconnect();
+    };
+    later('join', fail, JOIN_TIMEOUT);
+    wsService.connect(WS_URL, { onOpen: () => wsService.send({ ...message, playerName: nickname, sessionId }), onClose: fail });
+  }, [cancel, later, reconnect, saveSession]);
+
+  // Tidy the address bar, resume a saved game, and wake up with the phone
   useEffect(() => {
-    const unsubCreated = wsService.on('roomCreated', (data) => {
-      setRoomId(data.room.roomId);
-      setGameState(data.room);
-      setPhase('lobby');
-      setError('');
-      if (sessionIdRef.current && nicknameRef.current) {
-        sessionStorage.setItem('gtn_session', JSON.stringify({
-          sessionId: sessionIdRef.current,
-          roomId: data.room.roomId,
-          nickname: nicknameRef.current
-        }));
+    if (start.invite) window.history.replaceState(null, '', window.location.pathname);
+    if (start.resume) reconnect();
+    const wake = () => {
+      if (document.visibilityState === 'visible' && attempt.current !== null && !wsService.isOpen()) reconnect();
+    };
+    document.addEventListener('visibilitychange', wake);
+    const running = timers.current;
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      Object.values(running).forEach(clearTimeout);
+    };
+  }, [start, reconnect]);
+
+  useEffect(() => {
+    if (room?.status && room.status !== 'waiting') write(LOG_KEY, { roomId: room.roomId, startedAt: room.startedAt, log });
+  }, [log, room]);
+
+  // ── Server messages ─────────────────────────────
+  useEffect(() => {
+    const arrive = (data) => { // created or joined
+      cancel('join');
+      const wasReconnecting = reconnected();
+      setBusy(false);
+      setRoom(data.room);
+      if (now.current.phase === 'landing' || wasReconnecting) {
+        saveSession({ ...now.current.session, roomId: data.room.roomId });
+        setInvite('');
+        goTo('lobby');
       }
-    });
+    };
 
-    const unsubJoined = wsService.on('playerJoined', (data) => {
-      setRoomId(data.room.roomId);
-      setGameState(data.room);
-      if (phaseRef.current === 'landing') setPhase('lobby');
-      setError('');
-      if (sessionIdRef.current && nicknameRef.current) {
-        sessionStorage.setItem('gtn_session', JSON.stringify({
-          sessionId: sessionIdRef.current,
-          roomId: data.room.roomId,
-          nickname: nicknameRef.current
-        }));
-      }
-    });
+    const handlers = {
+      roomCreated: arrive,
+      playerJoined: arrive,
 
-    const unsubStarted = wsService.on('gameStarted', (data) => {
-      console.log('[App] gameStarted received', data);
-      setGameState(data.room);
-      setPhase('playing');
-    });
+      gameStarted: ({ room: next }) => {
+        resetGame();
+        setMode('');
+        setRoom(next);
+        goTo('playing');
+      },
 
-    const unsubUpdated = wsService.on('gameUpdated', (data) => {
-      setGameState(prev => {
-        if (prev && prev.players) {
-          const newlyDisconnected = data.room.players.find(p => 
-            p.isDisconnected && !prev.players.find(oldP => oldP.name === p.name)?.isDisconnected
-          );
-          if (newlyDisconnected) {
-            setToastMessage(`${DOMPurify.sanitize(newlyDisconnected.name)} left the game.`);
-            setTimeout(() => setToastMessage(''), 3000);
+      gameUpdated: ({ room: next }) => {
+        const previous = now.current.room;
+        const wasReconnecting = reconnected();
+        const left = previous && next.players.find((p) => p.isDisconnected && previous.players.some((old) => old.name === p.name && !old.isDisconnected));
+        if (left && !wasReconnecting) notify(`${clean(left.name)} lost connection`);
+        setRoom(next);
+
+        if (wasReconnecting) {
+          const saved = read(LOG_KEY);
+          const sameGame = saved?.roomId === next.roomId && saved?.startedAt === next.startedAt;
+          setLog(sameGame && next.status !== 'waiting' ? saved.log : []);
+          setLocalLock(false);
+          goTo(phaseFor(next.status));
+        }
+        if (next.gameMode === 'proximity' && next.status !== 'waiting') setLog((prev) => mergeFeed(prev, next.messages));
+        if (next.gameMode === 'elimination' && pendingGuess.current !== null) {
+          if (!next.lockedPlayers || next.lockedPlayers.includes(now.current.session?.nickname)) {
+            pendingGuess.current = null;
+            settled();
           }
         }
-        return data.room;
-      });
-      if (data.room.status === 'finished') {
-        if (data.room.winner) setWinner(DOMPurify.sanitize(data.room.winner));
-        const target = data.room.gameMode === 'elimination' ? data.room.roundTarget : data.room.players?.[0]?.target;
-        if (target !== undefined && target !== null) setLastTarget(target);
-      }
-
-      // If we are currently on landing (just reconnected), put us in correct phase
-      if (phaseRef.current === 'landing') {
-        if (data.room.status === 'playing') setPhase('playing');
-        else if (data.room.status === 'waiting') setPhase('lobby');
-        else if (data.room.status === 'finished') setPhase('result');
-      }
-    });
-
-    const unsubHint = wsService.on('guessResult', (data) => {
-      if (data.hintType === 'temperature') {
-        setLastHint(data.hint);
-      } else {
-        setLastHint(`Try something ${data.hint}!`);
-      }
-    });
-
-    const unsubOver = wsService.on('gameOver', (data) => {
-      setWinner(DOMPurify.sanitize(data.winner));
-      setLastTarget(data.target);
-      if (data.delay) {
-        setTimeout(() => setPhase('result'), data.delay);
-      } else {
-        setPhase('result');
-      }
-    });
-
-    const unsubRematch = wsService.on('rematchRequested', (data) => {
-      setToastMessage(`${DOMPurify.sanitize(data.playerName)} wants a rematch!`);
-      setTimeout(() => setToastMessage(''), 3000);
-    });
-
-    const unsubReturnedToLobby = wsService.on('returnedToLobby', (data) => {
-      setGameState(data.room);
-      setPhase('lobby');
-    });
-
-    const unsubPlayerLeft = wsService.on('playerLeft', (data) => {
-      setGameState(data.room);
-      setToastMessage(`${DOMPurify.sanitize(data.leftPlayer)} left the room.`);
-      setTimeout(() => setToastMessage(''), 3000);
-    });
-
-    const unsubRoundEnded = wsService.on('roundEnded', (data) => {
-      setGameState(data.room);
-      setRoundResults(data.roundResults);
-      setTimeout(() => {
-        setRoundResults(null);
-      }, 5000);
-    });
-
-    const unsubKicked = wsService.on('kicked', () => {
-      sessionStorage.removeItem('gtn_session');
-      setSessionId('');
-      wsService.disconnect();
-      setPhase('landing');
-      setGameState(null);
-      setError('You have been kicked from the room.');
-    });
-
-    const unsubError = wsService.on('error', (data) => {
-      setError(data.message);
-    });
-
-    return () => {
-      unsubCreated();
-      unsubJoined();
-      unsubStarted();
-      unsubUpdated();
-      unsubHint();
-      unsubOver();
-      unsubRematch();
-      unsubReturnedToLobby();
-      unsubPlayerLeft();
-      unsubRoundEnded();
-      unsubKicked();
-      unsubError();
-    };
-  }, []); // <-- Empty dependency: subscribe once, unsubscribe on unmount
-
-  const connectAndJoin = (name, action, roomCode = null) => {
-    const newSessionId = Math.random().toString(36).substring(2) + Date.now().toString(36);
-    setSessionId(newSessionId);
-    setNickname(name);
-    wsService.connect(
-      WS_URL,
-      () => {
-        if (action === 'createRoom') {
-          wsService.send({ action: 'createRoom', playerName: name, gameMode: 'race', sessionId: newSessionId });
-        } else {
-          wsService.send({ action: 'joinRoom', roomId: roomCode, playerName: name, sessionId: newSessionId });
-        }
+        if (next.status === 'finished') setOutcome((prev) => ({ winner: clean(next.winner), target: next.target ?? prev.target }));
       },
-      (err) => setError('Failed to connect to server. Check your WebSocket URL!'),
-      () => {
-        // Use ref for current phase
-        if (phaseRef.current !== 'landing') {
-          setError('Disconnected from server.');
-          setPhase('landing');
+
+      guessResult: (data) => {
+        settled();
+        const guess = data.guess ?? pendingGuess.current;
+        pendingGuess.current = null;
+        if (data.hintType !== 'temperature' && guess != null) setLog((prev) => [...prev, { guess, hint: data.hint }]);
+      },
+
+      roundEnded: ({ room: next, roundResults: results }) => {
+        pendingGuess.current = null;
+        settled();
+        setLocalLock(false);
+        setRoom(next);
+        setRoundResults(results);
+        setLog((prev) => [...prev, results]);
+        later('round', () => setRoundResults(null), 4800);
+      },
+
+      gameOver: ({ winner, target, delay }) => {
+        settled();
+        setRoom((prev) => prev && { ...prev, status: 'finished', winner });
+        setOutcome({ winner: clean(winner), target: target ?? null });
+        later('result', () => goTo('result'), delay || 0);
+      },
+
+      returnedToLobby: ({ room: next }) => {
+        resetGame();
+        setRoom(next);
+        goTo('lobby');
+      },
+
+      playerLeft: ({ room: next, leftPlayer }) => {
+        setRoom(next);
+        notify(`${clean(leftPlayer)} was removed`);
+      },
+
+      rematchRequested: ({ playerName }) => notify(`${clean(playerName)} wants a rematch`),
+
+      reaction: ({ playerName, reaction }) => {
+        const id = `${Date.now()}-${Math.random()}`;
+        playPop();
+        setReactions((prev) => {
+          const taken = new Set(prev.map((r) => r.lane));
+          const lane = [0, 1, 2, 3, 4].find((l) => !taken.has(l)) ?? 0;
+          return [...prev, { id, name: clean(playerName), reaction, lane }];
+        });
+        setTimeout(() => setReactions((prev) => prev.filter((r) => r.id !== id)), 2200);
+      },
+
+      kicked: () => exitToLanding('The host removed you from the room.'),
+
+      error: ({ message }) => {
+        if (attempt.current !== null) {
+          // The lobby forgets players who drop, so walk back in under the same name
+          const { session: s, phase: p, room: r } = now.current;
+          if (message === 'Player not found in room' && (p === 'landing' || r?.status === 'waiting')) {
+            wsService.send({ action: 'joinRoom', roomId: s.roomId, playerName: s.nickname, sessionId: s.sessionId });
+          } else {
+            exitToLanding(message === 'Room not found' ? 'That room has closed.' : message);
+          }
+          return;
         }
-      }
-    );
+        if (now.current.phase === 'landing') {
+          cancel('join');
+          setBusy(false);
+          setLandingError(message);
+          return;
+        }
+        settled();
+        pendingGuess.current = null;
+        setLocalLock(message === 'You already guessed this round!');
+        notify(message, 'error');
+      },
+    };
+    const offs = Object.entries(handlers).map(([type, fn]) => wsService.on(type, fn));
+    return () => offs.forEach((off) => off());
+  }, [cancel, exitToLanding, goTo, later, notify, reconnected, resetGame, saveSession, settled]);
+
+  // ── Player actions ──────────────────────────────
+  const me = session?.nickname || '';
+  const roomId = session?.roomId || '';
+  const isHost = room?.hostName === me;
+  const shownMode = (isHost && mode) || room?.gameMode || 'race';
+  const send = (message) => {
+    const sent = wsService.send({ ...message, roomId });
+    if (!sent) notify('Not connected yet. Try again in a moment.', 'error');
+    return sent;
   };
 
-  const handleCreateRoom = (name) => connectAndJoin(name, 'createRoom');
-  const handleJoinRoom = (name, code) => connectAndJoin(name, 'joinRoom', code);
-
-  const handleSetGameMode = (mode) => {
-    setSelectedMode(mode);
+  const chooseMode = (next) => {
+    setMode(next);
+    if (room.status === 'waiting') send({ action: 'setGameMode', gameMode: next });
   };
+  const startGame = () => send({ action: 'startGame', gameMode: shownMode });
+  const guess = useCallback((n) => {
+    if (!wsService.send({ action: 'guess', roomId, guess: String(n) })) return;
+    pendingGuess.current = n;
+    setSubmitting(true);
+    if (now.current.room?.gameMode === 'elimination') setLocalLock(true);
+    later('reply', () => {
+      setSubmitting(false);
+      // No confirmation: let them try again unless the server says otherwise
+      if (pendingGuess.current !== null && now.current.room?.lockedPlayers) setLocalLock(false);
+    }, REPLY_TIMEOUT);
+  }, [later, roomId]);
 
-  const handleStartGame = () => {
-    wsService.send({ action: 'startGame', roomId, gameMode: selectedMode || gameState.gameMode });
+  const screens = {
+    landing: () => (
+      <LandingPage inviteCode={invite} initialName={me || start.resume?.nickname} busy={busy} error={landingError} onClearError={() => setLandingError('')}
+        onCreateRoom={(name) => enter(name, { action: 'createRoom', gameMode: 'race' })}
+        onJoinRoom={(name, code) => enter(name, { action: 'joinRoom', roomId: code })} />
+    ),
+    lobby: () => (
+      <Lobby players={room.players} roomId={roomId} me={me} isHost={isHost} hostName={room.hostName} mode={shownMode} status={room.status} notify={notify}
+        onSetMode={chooseMode} onStart={startGame} onLeave={() => exitToLanding()} onKick={(name) => send({ action: 'kickPlayer', targetPlayerName: name })} />
+    ),
+    playing: () => (
+      <GamePhase gameState={room} me={me} log={log} submitting={submitting} localLock={localLock} roundResults={roundResults} offline={reconnecting}
+        onGuess={guess} onReact={(reaction) => send({ action: 'reaction', reaction })} onLeave={() => exitToLanding()} />
+    ),
+    result: () => (
+      <ResultPhase {...outcome} me={me} isHost={isHost} hostName={room.hostName} mode={room.gameMode} log={log}
+        onPlayAgain={() => (isHost ? startGame() : send({ action: 'rematchRequest', playerName: me }))}
+        onBackToRoom={() => (isHost ? send({ action: 'returnToLobby' }) : goTo('lobby'))} onLeave={() => exitToLanding()} />
+    ),
   };
-
-  const handleLeaveRoom = () => {
-    sessionStorage.removeItem('gtn_session');
-    setSessionId('');
-    wsService.disconnect();
-    setPhase('landing');
-    setGameState(null);
-  };
-
-  const handleKickPlayer = (targetName) => {
-    wsService.send({ action: 'kickPlayer', roomId, targetPlayerName: targetName });
-  };
-
-  const handleBackToRoom = () => {
-    if (isHost) {
-      wsService.send({ action: 'returnToLobby', roomId });
-    } else {
-      setPhase('lobby');
-    }
-  };
-
-  const handlePlayAgain = () => {
-    if (isHost) {
-      handleStartGame();
-    } else {
-      wsService.send({ action: 'rematchRequest', roomId, playerName: nickname });
-    }
-  };
-
-  const handleGuess = (guess) => {
-    setLastHint(''); // reset hint while waiting for server response
-    wsService.send({ action: 'guess', roomId, guess: guess.toString() });
-  };
+  const screen = phase === 'landing' || room ? phase : 'landing';
 
   return (
-    <ErrorBoundary>
-      <div className="relative min-h-screen mesh-bg text-white overflow-x-hidden overflow-y-auto font-inter">
-      {/* ── Error Toast ────────────────────────────── */}
-      <AnimatePresence>
-        {error && (
-          <motion.div
-            initial={{ opacity: 0, y: -30, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -30, scale: 0.95 }}
-            className="absolute top-4 left-1/2 transform -translate-x-1/2 z-50 bg-red-500/15 backdrop-blur-md border border-red-500/30 text-red-300 px-6 py-3 rounded-xl shadow-2xl font-space font-bold flex items-center gap-3"
-          >
-            <span className="text-red-400">⚠</span>
-            {error}
-            <button
-              onClick={() => setError('')}
-              className="ml-2 opacity-50 hover:opacity-100 font-bold text-lg transition-opacity"
-            >
-              ×
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* ── Info Toast ─────────────────────────────── */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div
-            initial={{ opacity: 0, y: -30, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -30, scale: 0.95 }}
-            className="absolute top-20 left-1/2 transform -translate-x-1/2 z-50 bg-brand-primary/15 backdrop-blur-md border border-brand-primary/30 text-white px-6 py-3 rounded-xl shadow-2xl font-space font-bold flex items-center gap-3"
-          >
-            <span className="text-brand-primary">ℹ</span>
-            {toastMessage}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* ── Phase Router ───────────────────────────── */}
-      <AnimatePresence>
-        {phase === 'landing' && (
-          <motion.div key="landing" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }} className="absolute inset-0">
-            <LandingPage onCreateRoom={handleCreateRoom} onJoinRoom={handleJoinRoom} />
-          </motion.div>
-        )}
-        
-        {phase === 'lobby' && gameState && (
-          <motion.div key="lobby" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }} className="absolute inset-0">
-            <Lobby 
-              players={gameState.players.map(p => ({
-                name: DOMPurify.sanitize(p.name),
-                isDisconnected: p.isDisconnected
-              }))} 
-              roomId={roomId} 
-              isHost={isHost} 
-              gameMode={gameState.gameMode} 
-              setGameMode={handleSetGameMode}
-              onStartGame={handleStartGame} 
-              onLeave={handleLeaveRoom}
-              onKick={handleKickPlayer}
-              hostName={gameState.hostName}
-            />
-          </motion.div>
-        )}
-        
-        {phase === 'playing' && gameState && (
-          <motion.div key="playing" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }} className="absolute inset-0">
-            <GamePhase 
-              gameState={gameState} 
-              myNickname={nickname} 
-              onGuess={handleGuess}
-              lastHint={lastHint}
-              roundResults={roundResults}
-              onLeave={handleLeaveRoom}
-            />
-          </motion.div>
-        )}
-        
-        {phase === 'result' && gameState && (
-          <motion.div key="result" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }} className="absolute inset-0">
-            <ResultPhase 
-              winner={winner}
-              myNickname={nickname}
-              isHost={isHost}
-              onPlayAgain={handlePlayAgain}
-              onBackToRoom={handleBackToRoom}
-              target={lastTarget}
-              gameMode={gameState.gameMode}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-    </ErrorBoundary>
+    <>
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
+      {reconnecting && (
+        <p role="status" className="fixed inset-x-0 bottom-0 z-50 bg-brass text-dial text-center font-plate font-semibold text-lg py-2" style={{ paddingBottom: 'max(8px, env(safe-area-inset-bottom))' }}>
+          Connection lost. Getting you back in…
+        </p>
+      )}
+      <ReactionLayer reactions={reactions} />
+      {/* No exit animation: a new screen must never wait on the old one */}
+      <motion.div key={screen} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.2 }}>
+        {screens[screen]()}
+      </motion.div>
+    </>
   );
 }
 
-export default App;
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <MotionConfig reducedMotion="user"><Game /></MotionConfig>
+    </ErrorBoundary>
+  );
+}
