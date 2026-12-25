@@ -4,67 +4,52 @@ class WebSocketService {
     this.listeners = {};
   }
 
-  connect(url, onConnect, onError, onClose) {
-    // Prevent multiple connections
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      if (onConnect) onConnect();
-      return;
-    }
+  /**
+   * Opens a connection, replacing one that is still being set up. An open one is reused.
+   * onClose fires only when the connection is lost or refused, never after disconnect().
+   */
+  connect(url, { onOpen, onClose }) {
+    if (this.isOpen()) { onOpen(); return; }
+    this.disconnect();
 
-    this.ws = new WebSocket(url);
-
-    this.ws.onopen = () => {
-      console.log('WebSocket connected');
-      if (onConnect) onConnect();
-    };
-
-    this.ws.onmessage = (event) => {
+    const ws = new WebSocket(url);
+    this.ws = ws;
+    const current = () => this.ws === ws;
+    ws.onopen = () => { if (current()) onOpen(); };
+    ws.onclose = () => { if (current()) { this.ws = null; onClose(); } };
+    ws.onmessage = (event) => {
+      if (!current()) return;
+      let data;
       try {
-        const data = JSON.parse(event.data);
-        const { type } = data;
-        if (this.listeners[type]) {
-          this.listeners[type].forEach(callback => callback(data));
-        }
+        data = JSON.parse(event.data);
       } catch (err) {
         console.error('Failed to parse WebSocket message', err);
+        return;
       }
+      (this.listeners[data.type] || []).forEach((callback) => callback(data));
     };
+  }
 
-    this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      if (onError) onError(error);
-    };
-
-    this.ws.onclose = () => {
-      console.log('WebSocket disconnected');
-      if (onClose) onClose();
-    };
+  isOpen() {
+    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   disconnect() {
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
   }
 
+  /** Returns false if the message could not be sent. */
   send(data) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
-    } else {
-      console.error('WebSocket is not open. Cannot send message:', data);
-    }
+    if (!this.isOpen()) return false;
+    this.ws.send(JSON.stringify(data));
+    return true;
   }
 
   on(eventType, callback) {
-    if (!this.listeners[eventType]) {
-      this.listeners[eventType] = [];
-    }
-    this.listeners[eventType].push(callback);
-    // Return unsubscribe function
-    return () => {
-      this.listeners[eventType] = this.listeners[eventType].filter(cb => cb !== callback);
-    };
+    (this.listeners[eventType] ??= []).push(callback);
+    return () => { this.listeners[eventType] = this.listeners[eventType].filter((cb) => cb !== callback); };
   }
 }
 

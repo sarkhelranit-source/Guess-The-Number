@@ -1,15 +1,20 @@
 # 🎯 Guess The Number — Real-Time Multiplayer
 
-A real-time, browser-based multiplayer number guessing game powered by **React**, **AWS WebSockets**, and a fully **serverless backend**. Create a room, share the code with friends, and compete across three unique game modes — all from your browser, no sign-up required.
+A real-time, browser-based multiplayer number guessing game powered by **React**, **AWS WebSockets**, and a fully **serverless backend**. Create a room, share the code with friends, and compete across four unique game modes — all from your browser, no sign-up required.
 
 ---
 
 ## ✨ Features
 
 - **Instant Multiplayer** — Create or join rooms using a 4-letter code. No accounts, no friction.
-- **3 Game Modes** — Race, Proximity Hints, and Elimination, each with distinct mechanics.
+- **4 Game Modes** — Silent Alarm, Vault Duel, Heist Crew (co-op), and Elimination, each with distinct mechanics.
 - **Real-Time WebSockets** — Bidirectional communication via AWS API Gateway WebSocket API.
-- **Rich Animations** — GSAP floating numbers, Framer Motion page transitions, glassmorphism UI, and cinematic game-over reveals.
+- **Crack-the-Safe UI** — A working combination dial with 100 positions, a live 1–100 range strip, sliding bolts, and a vault door that swings open on the number.
+- **Built for Phones** — Spin the dial or use the built-in keypad (no system keyboard), with vibration on Android and layouts for small, tall, and landscape screens.
+- **Invite Links** — Share `?room=ABCD` links that open the join screen with the code filled in.
+- **Reactions & Recaps** — Quick in-game reactions, and a replay of how the number was closed in on.
+- **Reload-Proof Games** — Refreshing or switching apps keeps your seat, turn, host role, and secrets for 15 seconds in a game (2 minutes in the lobby). After that the others carry on without you, and you can still come back.
+- **Turn Clock** — Everyone gets 30 seconds to play. Run out and your turn is skipped; twice in a row and the others carry on without you until you tap **I'm back**. In Elimination, or while setting a Vault Duel number, running out puts you out.
 - **Lobby System** — Host controls for mode selection, in-lobby rules modals, and player management.
 - **Rematch & Replay** — Play again instantly or return to the lobby to switch modes.
 
@@ -17,24 +22,25 @@ A real-time, browser-based multiplayer number guessing game powered by **React**
 
 ## 🎮 Game Modes
 
-### 🏁 Race
-All players guess **simultaneously**. Everyone shares the same secret number. Hints (`Higher` / `Lower`) are **private** — your opponents can't see your progress. First to guess correctly wins.
+### 🚨 Silent Alarm
+**Turn-based**, 2+ players. Pick a number inside the open range. Every miss closes the range for everyone. Whoever hits the hidden number is **out**, and a new round starts with a new number. The last player left wins.
 
-### 🌡️ Proximity Hints
-**Turn-based** guessing with a twist. Instead of `Higher` or `Lower`, the live feed reveals how close each guess is using temperature hints:
+### 🔐 Vault Duel
+**Turn-based**, 2+ players. Everyone locks a secret number in their own safe. On your turn, pick a rival's safe and guess. The `Higher` / `Lower` hint is **private** to you; everyone else only hears that you missed. If your safe is cracked you are out, and the last safe shut wins.
 
-| Hint | Distance from Target |
+### 🤝 Heist Crew
+**Co-op**, 1+ players. The crew takes turns to crack **3 safes** with **18 shared guesses**. Each guess gets a temperature that everyone can see:
+
+| Hint | Distance from the number |
 |---|---|
-| 🌋 **Boiling** | Within 5 |
-| 🔥 **Hot** | Within 15 |
-| ☀️ **Warm** | Within 30 |
-| 🧊 **Cold** | Within 50 |
-| ❄️ **Freezing** | More than 50 away |
-
-Players must deduce the answer by cross-referencing everyone's temperature hints — a multiplayer logic puzzle.
+| 🌋 **Boiling** | 1–5 |
+| 🔥 **Hot** | 6–15 |
+| ☀️ **Warm** | 16–30 |
+| 🧊 **Cold** | 31–50 |
+| ❄️ **Freezing** | 51 or more |
 
 ### 💀 Elimination
-Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated. Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
+Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated (as is anyone who disconnected or ran out of time without guessing). Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
 
 ---
 
@@ -51,8 +57,8 @@ Each round, every player makes **one blind guess** — no hints during the round
 | **React 18** | UI framework |
 | **Vite 5** | Build tool & dev server |
 | **Tailwind CSS 3** | Utility-first styling |
-| **Framer Motion** | Page transitions & micro-animations |
-| **GSAP** | Landing page floating number animations |
+| **Framer Motion** | Dial physics & micro-animations |
+| **Web Audio API** | Synthesized sound effects, no audio files |
 | **DOMPurify** | XSS sanitization for user-generated content |
 
 ### Backend
@@ -104,6 +110,9 @@ Each round, every player makes **one blind guess** — no hints during the round
 
 5. Open your browser to `http://localhost:5173` and start playing!
 
+#### Playing locally without AWS
+`npm run dev:server` runs the real Lambda handlers on your machine, with in-memory stand-ins for DynamoDB and API Gateway. Put `VITE_WS_URL=ws://localhost:3001` in `.env`, then run `npm run dev` in a second terminal. Run the backend tests with `npm test`.
+
 ---
 
 ### Backend Setup
@@ -117,10 +126,11 @@ Create the following resources manually in the AWS Console:
    - `ConnectionsTable` — Partition key: `connectionId` (String)
    - `GamesTable` — Partition key: `roomId` (String)
    - Both using **On-Demand** billing mode
+   - On `GamesTable`, turn on **Time to Live** with the attribute `expiresAt`, so old rooms are deleted automatically
 
 2. **Lambda Functions** (Node.js 24.x runtime):
-   - `ConnectHandlerFunction` — Paste code from `backend/src/handlers/connect.mjs`
-   - `GameLogicHandlerFunction` — Paste code from `backend/src/handlers/gameLogic.mjs`
+   - `ConnectHandlerFunction` — Paste code from `backend/dist/connect.mjs` (see [Updating Lambda Code](#updating-lambda-code))
+   - `GameLogicHandlerFunction` — Paste code from `backend/dist/gameLogic.mjs`
 
 3. **Environment Variables** on each Lambda:
    | Lambda | Variable | Value |
