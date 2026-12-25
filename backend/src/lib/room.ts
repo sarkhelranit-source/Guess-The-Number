@@ -372,8 +372,9 @@ export const settleClock = (room: any): any[] | null => {
 
 /** Puts a player back in their seat on a new connection, or on the same one if they were only idle. */
 export const returnPlayer = (room: any, player: any, connectionId: string) => {
-  // No clock was being kept while they were away, so don't hold the old one against anyone
-  const stale = room.status === 'playing' && (!isTimed(room) || Date.now() >= room.turnDeadline);
+  // With nobody else to keep waiting no clock was kept, so don't hold the old one against anyone.
+  // One that was running stands even if it has expired, or a refresh would dodge the miss.
+  const untimed = room.status === 'playing' && !isTimed(room);
   if (room.hostId === player.connectionId) room.hostId = connectionId;
   player.connectionId = connectionId;
   player.isDisconnected = false;
@@ -381,7 +382,8 @@ export const returnPlayer = (room: any, player: any, connectionId: string) => {
   delete player.disconnectedAt;
   ensureHost(room);
   if (room.status === 'playing' && room.gameMode !== 'elimination') ensureTurn(room);
-  if (stale) startClock(room);
+  // A later deadline means a round's result is still showing, so keep what is left of that pause
+  if (untimed) room.turnDeadline = Math.max(room.turnDeadline || 0, Date.now() + TURN_LIMIT);
 };
 
 /**

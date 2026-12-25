@@ -499,6 +499,27 @@ test('clock: a lone player is never timed, and a returning friend starts it fres
   assert.ok(room(roomId).turnDeadline > Date.now() + 29_000);
 });
 
+test('clock: a friend returning during a reveal does not cut the pause short', async () => {
+  const { roomId, guess } = await setup('heist', ['a', 'b']);
+  await vanish(roomId, 'b');
+  rig(roomId, 0, 50);
+  await guess('a', 50);
+  const { turnDeadline } = room(roomId);
+  await reload(roomId, 'b');
+  assert.equal(room(roomId).turnDeadline, turnDeadline);
+});
+
+test('clock: refreshing after time runs out does not dodge the miss', async () => {
+  const { roomId } = await setup('trap');
+  const r = rig(roomId, 1);
+  const expired = r.turnDeadline = Date.now() - 1;
+  await reload(roomId, 'b');
+  assert.equal(room(roomId).turnDeadline, expired);
+  await send('a', { action: 'checkAway', roomId });
+  assert.deepEqual(last('a', 'timeUp').players, ['Ben']);
+  assert.deepEqual([room(roomId).players[1].missed, room(roomId).currentTurnIndex], [1, 2]);
+});
+
 test('order: every room sent carries its saved version, so a late one can be ignored', async () => {
   const { roomId } = await setup('duel');
   await Promise.all([lockIn(roomId, 'a', 37), lockIn(roomId, 'b', 64), lockIn(roomId, 'c', 91)]);

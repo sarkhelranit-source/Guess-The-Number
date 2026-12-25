@@ -219,9 +219,10 @@ function Game() {
   useEffect(() => {
     const arrive = (data) => { // created or joined
       cancel('join');
-      const wasReconnecting = reconnected();
       setBusy(false);
-      applyRoom(data.room);
+      // Even a late answer lets us in from the landing page; the newer room is kept
+      if (!applyRoom(data.room) && now.current.phase !== 'landing') return;
+      const wasReconnecting = reconnected();
       if (now.current.phase === 'landing' || wasReconnecting) {
         saveSession({ ...now.current.session, roomId: data.room.roomId });
         setInvite('');
@@ -234,9 +235,9 @@ function Game() {
       playerJoined: arrive,
 
       gameStarted: ({ room: next }) => {
+        if (!applyRoom(next)) return;
         resetGame();
         setMode('');
-        applyRoom(next);
         goTo('playing');
       },
 
@@ -253,22 +254,28 @@ function Game() {
           setLog(sameGame && next.status !== 'waiting' ? saved.log : []);
           setLocalLock(false);
           goTo(phaseFor(next.status));
+        } else if (previous && next.status !== previous.status && next.status !== 'finished') {
+          // Overtook gameStarted or returnedToLobby, which will now be ignored as older
+          resetGame();
+          setMode('');
+          goTo(phaseFor(next.status));
         }
         if (pendingGuess.current !== null) {
           const locking = next.gameMode === 'elimination' || next.phase === 'setting';
           if (!locking || next.lockedPlayers.includes(now.current.session?.nickname)) {
             pendingGuess.current = null;
             settled();
+            setLocalLock(false); // lockedPlayers has it from here, even if roundEnded is ignored as older
           }
         }
         if (next.status === 'finished') setOutcome((prev) => ({ winner: clean(next.winner), target: next.target ?? prev.target }));
       },
 
       roundEnded: ({ room: next, roundResults: results }) => {
+        if (!applyRoom(next)) return;
         pendingGuess.current = null;
         settled();
         setLocalLock(false);
-        applyRoom(next);
         setRoundResults(results);
         setLog((prev) => [...prev, results]);
         later('round', () => setRoundResults(null), 4800);
@@ -282,13 +289,13 @@ function Game() {
       },
 
       returnedToLobby: ({ room: next }) => {
+        if (!applyRoom(next)) return;
         resetGame();
-        applyRoom(next);
         goTo('lobby');
       },
 
       playerLeft: ({ room: next, leftPlayer }) => {
-        applyRoom(next);
+        if (!applyRoom(next)) return;
         notify(`${clean(leftPlayer)} was removed`);
       },
 
