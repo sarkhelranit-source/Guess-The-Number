@@ -27,6 +27,7 @@ jobs:
       - name: Inject Environment Variables
         run: |
           echo "VITE_WS_URL=${{ secrets.VITE_WS_URL }}" > .env
+          echo "VITE_SITE_URL=${{ vars.SITE_URL }}" >> .env
 
       - name: Build Frontend
         run: npm run build
