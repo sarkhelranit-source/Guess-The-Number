@@ -1,24 +1,19 @@
 import { APIGatewayProxyHandler } from 'aws-lambda';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
-import { GAME_MODES, REACTIONS, getPublicRoom, heatFor, nextTurnIndex, randomTarget, settleEliminationRound } from '../lib/room';
+import {
+  DEFAULT_MODE, GAME_MODES, GameError, MIN_PLAYERS, REACTIONS, clearGame, getPublicRoom, messageFor,
+  playDuel, playHeist, playTrap, removePlayer, returnPlayer, settleAway, settleDuelSetup, settleEliminationRound, startMode,
+} from '../lib/room';
+import { CONNECTIONS_TABLE, docClient, loadRoom, retryOnConflict, saveRoom } from '../lib/store';
 
-const client = new DynamoDBClient({});
-const docClient = DynamoDBDocumentClient.from(client);
-const GAMES_TABLE = process.env.GAMES_TABLE_NAME!;
-const CONNECTIONS_TABLE = process.env.CONNECTIONS_TABLE_NAME!;
-
-if (!process.env.GAMES_TABLE_NAME || !process.env.CONNECTIONS_TABLE_NAME) {
-  throw new Error("Missing required environment variables: GAMES_TABLE_NAME or CONNECTIONS_TABLE_NAME");
-}
-
-class GameError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'GameError';
-  }
-}
+/** A whole number from 1 to 100, or a GameError the player can read. */
+const readNumber = (text: any) => {
+  if (!/^-?\d+$/.test(text)) throw new GameError('Invalid guess! Must be a number.');
+  const num = parseInt(text, 10);
+  if (num < 1 || num > 100) throw new GameError('Invalid guess! Must be between 1 and 100.');
+  return num;
+};
 
 export const handler: APIGatewayProxyHandler = async (event) => {
   const connectionId = event.requestContext.connectionId;
@@ -83,19 +78,29 @@ export const handler: APIGatewayProxyHandler = async (event) => {
     }
   };
 
-  try {
+  /** Sends messages in order to everyone in the room who is connected. */
+  const broadcast = async (room: any, messages: any[]) => {
+    for (const message of messages) {
+      for (const p of room.players) {
+        if (!p.isDisconnected) await sendMessage(p.connectionId, messageFor(message, room, p.name));
+      }
+    }
+  };
+
+  // Everything in here may run more than once, so it must save before it sends anything
+  const handleAction = async () => {
     if (action === 'createRoom') {
       const newRoomId = Math.random().toString(36).substring(2, 6).toUpperCase();
       const safeName = (playerName || 'Host').substring(0, 15).replace(/[^a-zA-Z0-9 ]/g, "");
-      const newRoom = {
+      const newRoom: any = {
         roomId: newRoomId,
         hostId: connectionId,
-        gameMode: gameMode || 'race', // 'race', 'proximity', 'elimination'
+        gameMode: GAME_MODES.includes(gameMode) ? gameMode : DEFAULT_MODE,
         players: [{ connectionId, sessionId, name: safeName, score: 0, isDisconnected: false }],
         status: 'waiting', // waiting, playing, finished
         messages: [],
       };
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: newRoom }));
+      await saveRoom(newRoom, true);
       
       await docClient.send(new UpdateCommand({
         TableName: CONNECTIONS_TABLE,
@@ -107,9 +112,11 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       await sendMessage(connectionId!, { type: 'roomCreated', room: getPublicRoom(newRoom) });
 
     } else if (action === 'joinRoom') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
-      if (!room) throw new GameError('Room not found');
+      const room = await loadRoom(roomId);
+      if (!room?.players.length) throw new GameError('Room not found'); // empty: everyone chose to leave
       if (room.status !== 'waiting') throw new GameError('Game already started');
+
+      settleAway(room); // frees the names of people who never came back
 
       const safeName = (playerName || 'Guest').substring(0, 15).replace(/[^a-zA-Z0-9 ]/g, "");
 
@@ -120,8 +127,9 @@ export const handler: APIGatewayProxyHandler = async (event) => {
 
       const newPlayer = { connectionId, sessionId, name: safeName, score: 0, isDisconnected: false };
       room.players.push(newPlayer);
+      if (!room.players.some((p: any) => p.connectionId === room.hostId)) room.hostId = connectionId;
 
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
+      await saveRoom(room);
       await docClient.send(new UpdateCommand({
         TableName: CONNECTIONS_TABLE,
         Key: { connectionId },
@@ -136,19 +144,15 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       }
 
     } else if (action === 'reconnect') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room) throw new GameError('Room not found');
 
       const player = room.players.find((p: any) => p.sessionId === sessionId);
       if (!player) throw new GameError('Player not found in room');
 
-      if (room.hostId === player.connectionId) {
-        room.hostId = connectionId;
-      }
-      player.connectionId = connectionId;
-      player.isDisconnected = false;
+      returnPlayer(room, player, connectionId!);
 
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
+      await saveRoom(room);
       await docClient.send(new UpdateCommand({
         TableName: CONNECTIONS_TABLE,
         Key: { connectionId },
@@ -157,44 +161,34 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       }));
 
       // Notify the reconnected player of current game state
-      await sendMessage(connectionId!, { type: 'gameUpdated', room: getPublicRoom(room) });
+      await sendMessage(connectionId!, { type: 'gameUpdated', room: getPublicRoom(room, player.name) });
       
       // Notify everyone else that the player is back online
       for (const p of room.players) {
         if (!p.isDisconnected && p.connectionId !== connectionId) {
-          await sendMessage(p.connectionId, { type: 'gameUpdated', room: getPublicRoom(room) });
+          await sendMessage(p.connectionId, { type: 'gameUpdated', room: getPublicRoom(room, p.name) });
         }
       }
 
     } else if (action === 'startGame') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room || room.hostId !== connectionId) throw new GameError('Unauthorized');
+      settleAway(room);
+
+      if (gameMode) {
+        if (!GAME_MODES.includes(gameMode)) throw new GameError('Invalid game mode');
+        room.gameMode = gameMode; // Store selected mode!
+      }
+      const needed = MIN_PLAYERS[room.gameMode] ?? 1;
+      if (room.players.filter((p: any) => !p.isDisconnected).length < needed) {
+        throw new GameError(`This mode needs at least ${needed} players.`);
+      }
 
       room.status = 'playing';
       room.startedAt = Date.now(); // lets a reconnecting client tell this game from the last one
-      delete room.roundTarget; // Cleanup stale target from a previous elimination game
-      if (gameMode) {
-        if (!GAME_MODES.includes(gameMode)) {
-          throw new GameError('Invalid game mode');
-        }
-        room.gameMode = gameMode; // Store selected mode!
-      }
-      room.currentTurnIndex = nextTurnIndex(room.players, -1); // first connected player
-      room.messages = [];
-      delete room.winner; // Cleanup stale winner state
+      startMode(room);
 
-      // Assign target numbers
-      if (room.gameMode === 'elimination') {
-        room.roundTarget = randomTarget();
-        room.eliminated = [];
-        room.roundGuesses = {};
-        room.players.forEach((p: any) => delete p.target); // Cleanup stale target from previous modes
-      } else {
-        const commonTarget = randomTarget();
-        room.players.forEach((p: any) => p.target = commonTarget);
-      }
-
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
+      await saveRoom(room);
 
       for (const p of room.players) {
         await sendMessage(p.connectionId, { type: 'gameStarted', room: getPublicRoom(room) });
@@ -203,23 +197,10 @@ export const handler: APIGatewayProxyHandler = async (event) => {
     } else if (action === 'setGameMode') {
       if (!GAME_MODES.includes(gameMode)) throw new GameError('Invalid game mode');
 
-      // Targeted update: a whole-room Put here could overwrite someone joining at the same moment
-      let room: any;
-      try {
-        const { Attributes } = await docClient.send(new UpdateCommand({
-          TableName: GAMES_TABLE,
-          Key: { roomId },
-          UpdateExpression: 'set gameMode = :m',
-          ConditionExpression: 'hostId = :c AND #s = :w',
-          ExpressionAttributeNames: { '#s': 'status' },
-          ExpressionAttributeValues: { ':m': gameMode, ':c': connectionId, ':w': 'waiting' },
-          ReturnValues: 'ALL_NEW'
-        }));
-        room = Attributes;
-      } catch (e: any) {
-        if (e.name === 'ConditionalCheckFailedException') throw new GameError('Unauthorized');
-        throw e;
-      }
+      const room = await loadRoom(roomId);
+      if (!room || room.hostId !== connectionId || room.status !== 'waiting') throw new GameError('Unauthorized');
+      room.gameMode = gameMode;
+      await saveRoom(room);
 
       for (const p of room.players) {
         if (!p.isDisconnected) {
@@ -229,7 +210,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
 
     } else if (action === 'reaction') {
       if (!REACTIONS.includes(reaction)) throw new GameError('Unknown reaction');
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       const sender = room?.players.find((p: any) => p.connectionId === connectionId);
       if (!sender) throw new GameError('Player not in room');
 
@@ -255,25 +236,21 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       }
 
     } else if (action === 'returnToLobby') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room || room.hostId !== connectionId) throw new GameError('Unauthorized');
 
       room.status = 'waiting';
-      delete room.winner;
-      delete room.roundTarget;
-      room.messages = [];
-      room.eliminated = [];
-      room.roundGuesses = {};
-      room.players.forEach((p: any) => delete p.target);
+      clearGame(room);
+      room.players = room.players.filter((p: any) => !p.gone);
 
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
+      await saveRoom(room);
 
       for (const p of room.players) {
         await sendMessage(p.connectionId, { type: 'returnedToLobby', room: getPublicRoom(room) });
       }
 
     } else if (action === 'kickPlayer') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room) throw new GameError('Room not found');
       if (room.hostId !== connectionId) throw new GameError('Unauthorized');
 
@@ -284,7 +261,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       room.players = room.players.filter((p: any) => p.name !== targetPlayerName);
 
       // Save room changes
-      await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
+      await saveRoom(room);
 
       // Clean up kicked player's room mapping in connections table so they aren't part of this room anymore
       if (kickedPlayer.connectionId) {
@@ -310,7 +287,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       }
 
     } else if (action === 'rematchRequest') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room) throw new GameError('Room not found');
 
       const host = room.players.find((p: any) => p.connectionId === room.hostId);
@@ -318,8 +295,40 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         await sendMessage(host.connectionId, { type: 'rematchRequested', playerName });
       }
 
+    } else if (action === 'setSecret') {
+      const room = await loadRoom(roomId);
+      const player = room?.players.find((p: any) => p.connectionId === connectionId);
+      if (!player) throw new GameError('Player not in room');
+      const secret = readNumber(guess);
+      if (room.status !== 'playing' || room.phase !== 'setting' || Object.prototype.hasOwnProperty.call(room.secrets, player.name)) {
+        throw new GameError('Your number is already locked in!');
+      }
+
+      room.secrets[player.name] = secret;
+      const messages = settleDuelSetup(room) || [{ type: 'gameUpdated', room: getPublicRoom(room) }];
+      await saveRoom(room);
+      await broadcast(room, messages);
+
+    } else if (action === 'leaveRoom') {
+      const room = await loadRoom(roomId);
+      const player = room?.players.find((p: any) => p.connectionId === connectionId);
+      if (!player) return { statusCode: 200, body: 'Not in room' };
+      const messages = removePlayer(room, player);
+      await saveRoom(room);
+      await broadcast(room, messages);
+
+    } else if (action === 'checkAway') {
+      // Clients ask this while someone is missing, because nothing on the server runs on a timer
+      const room = await loadRoom(roomId);
+      if (!room?.players.some((p: any) => p.connectionId === connectionId)) return { statusCode: 200, body: 'Not in room' };
+      const messages = settleAway(room);
+      if (messages) {
+        await saveRoom(room);
+        await broadcast(room, messages);
+      }
+
     } else if (action === 'guess') {
-      const { Item: room } = await docClient.send(new GetCommand({ TableName: GAMES_TABLE, Key: { roomId } }));
+      const room = await loadRoom(roomId);
       if (!room || room.status !== 'playing') throw new GameError('Game not active');
 
       const player = room.players.find((p: any) => p.connectionId === connectionId);
@@ -328,99 +337,34 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       // Rate limit: Cooldown check (minimum 800ms between guesses)
       const now = Date.now();
       if (player.lastGuessedAt && now - player.lastGuessedAt < 800) {
-        await sendMessage(connectionId!, { type: 'error', message: "Slow down! You are guessing too fast." });
-        return { statusCode: 200, body: 'Rate limited' };
+        throw new GameError('Slow down! You are guessing too fast.');
       }
       player.lastGuessedAt = now;
+      const num = readNumber(guess);
 
-      if (!/^-?\d+$/.test(guess)) {
-        await sendMessage(connectionId!, { type: 'error', message: "Invalid guess! Must be a number." });
-        return { statusCode: 200, body: 'Invalid guess' };
-      }
-
-      const num = parseInt(guess);
-      if (isNaN(num)) {
-        await sendMessage(connectionId!, { type: 'error', message: "Invalid guess! Must be a number." });
-        return { statusCode: 200, body: 'Invalid guess' };
-      }
-      if (num < 1 || num > 100) {
-        await sendMessage(connectionId!, { type: 'error', message: "Invalid guess! Must be between 1 and 100." });
-        return { statusCode: 200, body: 'Out of range' };
-      }
-
-      if (room.gameMode === 'race') {
-        if (num === player.target) {
-          room.status = 'finished';
-          room.winner = player.name;
-          await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
-          for (const p of room.players) {
-            await sendMessage(p.connectionId, { type: 'gameOver', winner: player.name, target: player.target });
-          }
-        } else {
-          const hint = num < player.target ? 'higher' : 'lower';
-          await sendMessage(connectionId!, { type: 'guessResult', hint, guess: num });
-        }
-      } else if (room.gameMode === 'proximity') {
-        // TURN BASED LOGIC
-        const currentPlayer = room.players[room.currentTurnIndex];
-        if (currentPlayer.connectionId !== connectionId) {
-          await sendMessage(connectionId!, { type: 'error', message: "It's not your turn!" });
-          return { statusCode: 200, body: 'Not turn' };
-        }
-
-        if (num === currentPlayer.target) {
-          room.status = 'finished';
-          room.winner = player.name;
-          await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
-          for (const p of room.players) {
-            await sendMessage(p.connectionId, { type: 'gameOver', winner: player.name, target: currentPlayer.target });
-          }
-        } else {
-          const { heat, label: temp } = heatFor(Math.abs(num - currentPlayer.target));
-
-          room.currentTurnIndex = nextTurnIndex(room.players, room.currentTurnIndex);
-
-          if (!room.messages) room.messages = [];
-          room.messages.unshift({ nickname: player.name, message: `Guessed ${num} (${temp})`, guess: num, heat });
-          if (room.messages.length > 20) room.messages.pop(); // keep last 20
-          
-          await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
-          
-          for (const p of room.players) {
-            await sendMessage(p.connectionId, { type: 'gameUpdated', room: getPublicRoom(room) });
-          }
-          await sendMessage(connectionId!, { type: 'guessResult', hint: temp, hintType: 'temperature', guess: num });
-        }
-      } else if (room.gameMode === 'elimination') {
-        // ELIMINATION LOGIC
+      let messages: any[];
+      if (room.gameMode === 'trap') messages = playTrap(room, player, num);
+      else if (room.gameMode === 'heist') messages = playHeist(room, player, num);
+      else if (room.gameMode === 'duel') messages = playDuel(room, player, num, targetPlayerName);
+      else if (room.gameMode === 'elimination') {
         if (!room.eliminated) room.eliminated = [];
         if (!room.roundGuesses) room.roundGuesses = {};
-
-        if (room.eliminated.includes(player.name)) {
-          await sendMessage(connectionId!, { type: 'error', message: "You are eliminated!" });
-          return { statusCode: 200, body: 'Eliminated' };
-        }
-
-        if (Object.prototype.hasOwnProperty.call(room.roundGuesses, player.name)) {
-          await sendMessage(connectionId!, { type: 'error', message: "You already guessed this round!" });
-          return { statusCode: 200, body: 'Already guessed' };
-        }
-
+        if (room.eliminated.includes(player.name)) throw new GameError('You are eliminated!');
+        if (Object.prototype.hasOwnProperty.call(room.roundGuesses, player.name)) throw new GameError('You already guessed this round!');
         room.roundGuesses[player.name] = num;
-
-        const roundMessages = settleEliminationRound(room);
-        await docClient.send(new PutCommand({ TableName: GAMES_TABLE, Item: room }));
-
         // No round messages means we are still waiting: just show who has locked in
-        for (const message of roundMessages || [{ type: 'gameUpdated', room: getPublicRoom(room) }]) {
-          for (const p of room.players) {
-            if (!p.isDisconnected) await sendMessage(p.connectionId, message);
-          }
-        }
-      }
+        messages = settleEliminationRound(room) || [{ type: 'gameUpdated', room: getPublicRoom(room) }];
+      } else throw new GameError('This game mode is no longer available.');
+
+      await saveRoom(room);
+      await broadcast(room, messages);
     }
 
     return { statusCode: 200, body: 'Processed' };
+  };
+
+  try {
+    return await retryOnConflict(handleAction);
   } catch (error: any) {
     console.error('Logic error:', error);
     const clientMessage = error.name === 'GameError' ? error.message : 'An unexpected server error occurred.';

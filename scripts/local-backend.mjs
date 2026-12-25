@@ -21,32 +21,47 @@ const STUBS = {
     const tables = globalThis.__gtnLocal.tables;
     const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
     const table = (name) => tables[name] ??= new Map();
+    // 'a', '#a' or '#a.#b' → ['a', 'b']
+    const pathOf = (text, input) => text.split('.').map((part) => {
+      if (part === 'status') throw new Error('"status" is reserved in DynamoDB: alias it');
+      return part[0] === '#' ? input.ExpressionAttributeNames[part] : part;
+    });
+    const valueAt = (item, path) => path.reduce((at, key) => at?.[key], item);
     const holds = (condition, item, input) => condition.split(' OR ').some((alt) => alt.split(' AND ').every((term) => {
-      const missing = term.trim().match(/^attribute_not_exists\\((\\w+)\\)$/);
-      if (missing) return item?.[missing[1]] === undefined;
-      const [, rawName, op, ref] = term.trim().match(/^(#?\\w+) (=|<=) (:\\w+)$/);
-      if (rawName === 'status') throw new Error('"status" is reserved in DynamoDB: alias it');
-      const left = item?.[rawName[0] === '#' ? input.ExpressionAttributeNames[rawName] : rawName];
+      const missing = term.trim().match(/^attribute_not_exists\\(([#\\w.]+)\\)$/);
+      if (missing) return valueAt(item, pathOf(missing[1], input)) === undefined;
+      const [, name, op, ref] = term.trim().match(/^([#\\w.]+) (=|<=) (:\\w+)$/);
+      const left = valueAt(item, pathOf(name, input));
       const right = input.ExpressionAttributeValues[ref];
       return left !== undefined && (op === '=' ? left === right : left <= right);
     }));
     const send = async ({ constructor, input }) => {
       const rows = table(input.TableName);
+      const check = (current) => {
+        if (input.ConditionExpression && !holds(input.ConditionExpression, current, input)) {
+          throw Object.assign(new Error('Condition failed'), { name: 'ConditionalCheckFailedException' });
+        }
+      };
       if (constructor === PutCommand) {
-        rows.set(input.TableName === 'games' ? input.Item.roomId : input.Item.connectionId, clone(input.Item));
+        const id = input.TableName === 'games' ? input.Item.roomId : input.Item.connectionId;
+        check(rows.get(id));
+        rows.set(id, clone(input.Item));
         return {};
       }
       const key = Object.values(input.Key)[0];
       if (constructor === GetCommand) return { Item: clone(rows.get(key)) };
       if (constructor === DeleteCommand) { rows.delete(key); return {}; }
       const current = rows.get(key);
-      if (input.ConditionExpression && !holds(input.ConditionExpression, current, input)) {
-        throw Object.assign(new Error('Condition failed'), { name: 'ConditionalCheckFailedException' });
-      }
-      const item = { ...input.Key, ...current };
-      const set = input.UpdateExpression.match(/^set (\\w+) = (:\\w+)$/);
+      check(current);
+      const item = { ...input.Key, ...clone(current) };
+      const set = input.UpdateExpression.match(/^set ([#\\w.]+) = (:\\w+)$/);
       const remove = input.UpdateExpression.match(/^remove (\\w+)$/);
-      if (set) item[set[1]] = input.ExpressionAttributeValues[set[2]];
+      if (set) {
+        const path = pathOf(set[1], input);
+        const parent = valueAt(item, path.slice(0, -1));
+        if (!parent) throw new Error('Document path does not exist: ' + set[1]);
+        parent[path.at(-1)] = input.ExpressionAttributeValues[set[2]];
+      }
       else if (remove) delete item[remove[1]];
       else throw new Error('Unsupported expression: ' + input.UpdateExpression);
       rows.set(key, clone(item));

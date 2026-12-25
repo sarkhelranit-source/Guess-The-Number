@@ -20,6 +20,7 @@ export class GameStack extends cdk.Stack {
 
     const gamesTable = new dynamodb.Table(this, 'GamesTable', {
       partitionKey: { name: 'roomId', type: dynamodb.AttributeType.STRING },
+      timeToLiveAttribute: 'expiresAt', // rooms are kept for a while so people can come back
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import ConfirmButton from './ui/ConfirmButton';
+import HeatKey from './ui/HeatKey';
 import RangeStrip from './ui/RangeStrip';
 import SoundToggle from './ui/SoundToggle';
 import { Check, Copy, Exit, Share } from './ui/icons';
@@ -12,8 +13,9 @@ import { playBolt, playClick, playJoin } from '../services/soundManager';
 
 const STEEL = '#C5CCC6';
 const DEMOS = {
-  race: { lo: 31, hi: 58, pick: 47, label: 'Example: hints have narrowed the range to 31 to 58' },
-  proximity: {
+  trap: { lo: 31, hi: 58, pick: 47, label: 'Example: misses have closed the range to 31 to 58' },
+  duel: { lo: 31, hi: 58, pick: 47, label: "Example: a rival's number is somewhere from 31 to 58" },
+  heist: {
     marks: [['freezing', 12], ['warm', 50], ['boiling', 74]].map(([h, n]) => ({ n, color: HEATS[h].color, label: HEATS[h].word })),
     label: 'Example: 12 was freezing, 50 was warm, 74 was boiling',
   },
@@ -28,7 +30,7 @@ export default function Lobby({ players, roomId, me, isHost, mode, status, onSet
   const present = players.filter((p) => !p.isDisconnected);
   const count = useRef(present.length);
   const active = modeById(mode);
-  const tooFew = mode === 'elimination' && present.length < 2;
+  const tooFew = present.length < active.min;
 
   useEffect(() => {
     if (present.length > count.current) { playJoin(); buzz('tap'); }
@@ -86,7 +88,7 @@ export default function Lobby({ players, roomId, me, isHost, mode, status, onSet
       <div className="grid gap-8 lg:grid-cols-[1.25fr_1fr] lg:gap-12">
         <section aria-labelledby="mode-title">
           <h2 id="mode-title" className="text-2xl mb-3">{isHost ? 'Choose a mode' : `${hostName} is choosing the mode`}</h2>
-          <div role="radiogroup" aria-labelledby="mode-title" className="grid grid-cols-3 rounded-md bg-dial p-1" style={{ boxShadow: 'inset 0 0 0 1.5px #5C7A71' }}
+          <div role="radiogroup" aria-labelledby="mode-title" className="grid grid-cols-2 sm:grid-cols-4 rounded-md bg-dial p-1" style={{ boxShadow: 'inset 0 0 0 1.5px #5C7A71' }}
             onKeyDown={(e) => {
               const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
               if (!step || !isHost) return;
@@ -97,7 +99,7 @@ export default function Lobby({ players, roomId, me, isHost, mode, status, onSet
             }}>
             {MODES.map((m) => (
               <button key={m.id} type="button" role="radio" aria-checked={m.id === mode} tabIndex={m.id === mode ? 0 : -1} disabled={!isHost}
-                className={`relative h-12 rounded font-plate font-bold text-lg min-[400px]:text-xl transition-colors ${m.id === mode ? 'text-dial' : 'text-lamp'} ${isHost ? '' : 'cursor-default'}`}
+                className={`relative h-12 rounded font-plate font-bold text-xl sm:text-lg md:text-xl transition-colors ${m.id === mode ? 'text-dial' : 'text-lamp'} ${isHost ? '' : 'cursor-default'}`}
                 onClick={() => pick(m.id)}>
                 {m.id === mode && <motion.span layoutId="mode-bolt" className="absolute inset-0 rounded bg-brass" transition={{ type: 'spring', stiffness: 420, damping: 34 }} />}
                 <span className="relative">{m.name}</span>
@@ -109,6 +111,7 @@ export default function Lobby({ players, roomId, me, isHost, mode, status, onSet
               <h3 className="text-xl mb-1">{active.summary}</h3>
               <p className="max-w-[56ch] mb-4 lg:min-h-[4.5em]">{active.rules}</p>
               <RangeStrip {...DEMOS[active.id]} dropDelay={0.15} targetDelay={0.7} />
+              {active.id === 'heist' && <HeatKey className="mt-4" />}
             </motion.div>
           </AnimatePresence>
         </section>
@@ -135,7 +138,7 @@ export default function Lobby({ players, roomId, me, isHost, mode, status, onSet
       <div className="sticky bottom-0 mt-auto -mx-4 px-4 pt-3 bg-enamel-deep border-t border-enamel-light lg:static lg:mt-2 lg:border-0" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
         {isHost ? (
           <>
-            {tooFew && <p className="text-center lg:text-left mb-2">Elimination needs at least 2 players.</p>}
+            {tooFew && <p className="text-center lg:text-left mb-2">{active.name} needs at least {active.min} players.</p>}
             <button type="button" className="btn btn-brass w-full lg:w-80 min-h-[56px] !text-2xl" disabled={tooFew} onClick={() => { playBolt(); buzz('lock'); onStart(); }}>Start game</button>
           </>
         ) : (

@@ -10,13 +10,19 @@ const Bolt = ({ shut }) => (
   </svg>
 );
 
-/** In-game player tag. `lock`: undefined hides the bolt, otherwise open/shut. */
-export const PlayerTag = forwardRef(function PlayerTag({ name, isMe, turn, out, lock, away }, ref) {
+/**
+ * In-game player tag. `lock`: undefined hides the bolt, otherwise open/shut.
+ * `note` is extra text. With `onAim` the tag is a button that picks this player's safe.
+ */
+export const PlayerTag = forwardRef(function PlayerTag({ name, isMe, turn, out, lock, away, note, aimed, onAim }, ref) {
   const status = out ? 'out' : away ? 'disconnected' : turn ? 'their turn' : lock === undefined ? '' : lock ? 'locked in' : 'still choosing';
   return (
-    <motion.li ref={ref} layout="position" className={`nameplate h-9 px-3 flex-none text-lg ${turn ? 'is-turn' : ''} ${out ? 'is-out' : ''} ${away && !out ? 'opacity-60' : ''}`}
+    <motion.li ref={ref} layout="position" className={`nameplate h-9 px-3 flex-none text-lg ${turn ? 'is-turn' : ''} ${aimed ? 'is-aim' : ''} ${out ? 'is-out' : ''} ${away && !out ? 'opacity-60' : ''}`}
       initial={{ opacity: 0, y: -8 }} animate={{ opacity: away && !out ? 0.6 : 1, y: 0 }}>
-      <span>{name}{isMe && ' (you)'}</span>
+      {onAim
+        ? <button type="button" className="font-plate font-semibold after:absolute after:-inset-1 after:rounded focus-visible:outline-none focus-visible:after:outline focus-visible:after:outline-[3px] focus-visible:after:outline-lamp" aria-pressed={aimed} aria-label={`Aim at ${name}'s safe`} onClick={onAim}>{name}</button>
+        : <span>{name}{isMe && ' (you)'}</span>}
+      {note && <span className="text-base font-bold whitespace-nowrap">{note}</span>}
       {away && !out && <span className="text-sm">Away</span>}
       {lock !== undefined && !out && !away && <Bolt shut={lock} />}
       {status && <span className="sr-only">, {status}</span>}

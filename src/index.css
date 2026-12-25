@@ -67,6 +67,7 @@
     box-shadow: 0 2px 0 #6F7B75;
   }
   .nameplate.is-turn { background: #D0A047; box-shadow: 0 2px 0 #8A6526; }
+  .nameplate.is-aim { box-shadow: 0 0 0 2px #182925, 0 0 0 4px #FFE9C2; }
   .nameplate.is-out { background: transparent; color: #A9B5AF; box-shadow: inset 0 0 0 1.5px #5C7A71; text-decoration: line-through; }
 
   /* ── Dial: always the biggest square that fits its slot ── */
@@ -84,7 +85,7 @@
     display: grid;
     gap: 10px;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto auto minmax(0, 1.35fr) minmax(0, 1fr) auto;
+    grid-template-rows: auto auto auto auto minmax(0, 1.35fr) minmax(min-content, 1fr) auto;
     grid-template-areas: 'head' 'players' 'strip' 'hint' 'dial' 'keys' 'act';
     max-width: 560px;
     margin: 0 auto;
@@ -129,6 +130,16 @@
   .area-head { grid-area: head; }
   .area-players { grid-area: players; }
   .area-strip { grid-area: strip; }
+  /* Temperature key (Heist Crew only): shares the strip's row, or the dial's on phones held sideways */
+  .area-heat { grid-area: strip; align-self: end; }
+  .game:has(.area-heat) .area-strip { padding-bottom: 56px; }
+  @media (orientation: landscape) and (max-height: 599px) {
+    .area-heat { grid-area: dial; }
+    .game:has(.area-heat) .area-strip { padding-bottom: 0; }
+    .game:has(.area-heat) .area-dial { padding-bottom: 56px; }
+    .game .game-tape { display: none; } /* a two-line hint needs the room */
+    .area-hint > p { font-size: 1.125rem; }
+  }
   .area-hint { grid-area: hint; }
   .area-dial { grid-area: dial; }
   .area-keys { grid-area: keys; }

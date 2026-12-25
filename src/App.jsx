@@ -9,7 +9,7 @@ import Toast from './components/ui/Toast';
 import { ReactionLayer } from './components/ui/Reactions';
 import { wsService } from './services/websocket';
 import { playPop } from './services/soundManager';
-import { mergeFeed } from './lib/guesses';
+import { DEFAULT_MODE } from './lib/modes';
 import { codeFromUrl } from './lib/invite';
 
 const WS_URL = import.meta.env.VITE_WS_URL;
@@ -20,6 +20,9 @@ const LOG_KEY = 'gtn_log';
 const RETRY_DELAYS = [0, 1000, 2000, 4000, 8000, 8000];
 const REPLY_TIMEOUT = 3000;
 const JOIN_TIMEOUT = 10000;
+const AWAY_CHECK = 5000;
+// The only answers to a reconnect that mean the seat is really lost
+const SEAT_LOST = ['Room not found', 'Player not found in room', 'Game already started', 'Name already taken in this room'];
 
 const read = (key) => { try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; } };
 const write = (key, value) => { try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* storage blocked */ } };
@@ -65,8 +68,8 @@ function Game() {
   const [busy, setBusy] = useState(Boolean(start.resume));
   const [landingError, setLandingError] = useState('');
   const [toast, setToast] = useState(null);
-  const [reconnecting, setReconnecting] = useState(false);
-  const [log, setLog] = useState([]); // guesses (race, proximity) or round results (elimination)
+  const [reconnecting, setReconnecting] = useState(Boolean(start.resume));
+  const [log, setLog] = useState([]); // results of finished rounds (trap, elimination)
   const [submitting, setSubmitting] = useState(false);
   const [localLock, setLocalLock] = useState(false);
   const [roundResults, setRoundResults] = useState(null);
@@ -140,7 +143,7 @@ function Game() {
       return;
     }
     attempt.current = n;
-    if (now.current.phase !== 'landing') setReconnecting(true);
+    setReconnecting(true);
     const retry = () => { cancel('grace'); reconnect(n + 1); };
     later('retry', () => {
       wsService.connect(WS_URL, {
@@ -230,8 +233,8 @@ function Game() {
       gameUpdated: ({ room: next }) => {
         const previous = now.current.room;
         const wasReconnecting = reconnected();
-        const left = previous && next.players.find((p) => p.isDisconnected && previous.players.some((old) => old.name === p.name && !old.isDisconnected));
-        if (left && !wasReconnecting) notify(`${clean(left.name)} lost connection`);
+        const left = previous && next.players.find((p) => p.gone && previous.players.some((old) => old.name === p.name && !old.gone));
+        if (left && !wasReconnecting) notify(`${clean(left.name)} has gone`);
         setRoom(next);
 
         if (wasReconnecting) {
@@ -241,21 +244,14 @@ function Game() {
           setLocalLock(false);
           goTo(phaseFor(next.status));
         }
-        if (next.gameMode === 'proximity' && next.status !== 'waiting') setLog((prev) => mergeFeed(prev, next.messages));
-        if (next.gameMode === 'elimination' && pendingGuess.current !== null) {
-          if (!next.lockedPlayers || next.lockedPlayers.includes(now.current.session?.nickname)) {
+        if (pendingGuess.current !== null) {
+          const locking = next.gameMode === 'elimination' || next.phase === 'setting';
+          if (!locking || next.lockedPlayers.includes(now.current.session?.nickname)) {
             pendingGuess.current = null;
             settled();
           }
         }
         if (next.status === 'finished') setOutcome((prev) => ({ winner: clean(next.winner), target: next.target ?? prev.target }));
-      },
-
-      guessResult: (data) => {
-        settled();
-        const guess = data.guess ?? pendingGuess.current;
-        pendingGuess.current = null;
-        if (data.hintType !== 'temperature' && guess != null) setLog((prev) => [...prev, { guess, hint: data.hint }]);
       },
 
       roundEnded: ({ room: next, roundResults: results }) => {
@@ -268,9 +264,9 @@ function Game() {
         later('round', () => setRoundResults(null), 4800);
       },
 
-      gameOver: ({ winner, target, delay }) => {
+      gameOver: ({ winner, target, delay, crewWon }) => {
         settled();
-        setRoom((prev) => prev && { ...prev, status: 'finished', winner });
+        setRoom((prev) => prev && { ...prev, status: 'finished', winner, crewWon });
         setOutcome({ winner: clean(winner), target: target ?? null });
         later('result', () => goTo('result'), delay || 0);
       },
@@ -307,9 +303,9 @@ function Game() {
           const { session: s, phase: p, room: r } = now.current;
           if (message === 'Player not found in room' && (p === 'landing' || r?.status === 'waiting')) {
             wsService.send({ action: 'joinRoom', roomId: s.roomId, playerName: s.nickname, sessionId: s.sessionId });
-          } else {
+          } else if (SEAT_LOST.includes(message)) {
             exitToLanding(message === 'Room not found' ? 'That room has closed.' : message);
-          }
+          } // anything else is a hiccup: the grace timer will try again
           return;
         }
         if (now.current.phase === 'landing') {
@@ -320,7 +316,7 @@ function Game() {
         }
         settled();
         pendingGuess.current = null;
-        setLocalLock(message === 'You already guessed this round!');
+        setLocalLock(message === 'You already guessed this round!' || message === 'Your number is already locked in!');
         notify(message, 'error');
       },
     };
@@ -328,15 +324,28 @@ function Game() {
     return () => offs.forEach((off) => off());
   }, [cancel, exitToLanding, goTo, later, notify, reconnected, resetGame, saveSession, settled]);
 
+  // Someone is missing: keep asking the server whether their time is up
+  const missing = Boolean(room?.players.some((p) => p.isDisconnected && !p.gone));
+  useEffect(() => {
+    if (!missing) return undefined;
+    const timer = setInterval(() => wsService.send({ action: 'checkAway', roomId: now.current.session?.roomId }), AWAY_CHECK);
+    return () => clearInterval(timer);
+  }, [missing]);
+
   // ── Player actions ──────────────────────────────
   const me = session?.nickname || '';
   const roomId = session?.roomId || '';
   const isHost = room?.hostName === me;
-  const shownMode = (isHost && mode) || room?.gameMode || 'race';
+  const shownMode = (isHost && mode) || room?.gameMode || DEFAULT_MODE;
   const send = (message) => {
     const sent = wsService.send({ ...message, roomId });
     if (!sent) notify('Not connected yet. Try again in a moment.', 'error');
     return sent;
+  };
+
+  const leave = () => {
+    wsService.send({ action: 'leaveRoom', roomId }); // on purpose, so nobody waits for us
+    exitToLanding();
   };
 
   const chooseMode = (next) => {
@@ -344,36 +353,38 @@ function Game() {
     if (room.status === 'waiting') send({ action: 'setGameMode', gameMode: next });
   };
   const startGame = () => send({ action: 'startGame', gameMode: shownMode });
-  const guess = useCallback((n) => {
-    if (!wsService.send({ action: 'guess', roomId, guess: String(n) })) return;
+  const guess = useCallback((n, targetPlayerName) => {
+    const { gameMode, phase: step } = now.current.room;
+    const setting = step === 'setting';
+    if (!wsService.send({ action: setting ? 'setSecret' : 'guess', roomId, guess: String(n), targetPlayerName })) return;
     pendingGuess.current = n;
     setSubmitting(true);
-    if (now.current.room?.gameMode === 'elimination') setLocalLock(true);
+    if (setting || gameMode === 'elimination') setLocalLock(true);
     later('reply', () => {
       setSubmitting(false);
       // No confirmation: let them try again unless the server says otherwise
-      if (pendingGuess.current !== null && now.current.room?.lockedPlayers) setLocalLock(false);
+      if (pendingGuess.current !== null) setLocalLock(false);
     }, REPLY_TIMEOUT);
   }, [later, roomId]);
 
   const screens = {
     landing: () => (
       <LandingPage inviteCode={invite} initialName={me || start.resume?.nickname} busy={busy} error={landingError} onClearError={() => setLandingError('')}
-        onCreateRoom={(name) => enter(name, { action: 'createRoom', gameMode: 'race' })}
+        onCreateRoom={(name) => enter(name, { action: 'createRoom', gameMode: DEFAULT_MODE })}
         onJoinRoom={(name, code) => enter(name, { action: 'joinRoom', roomId: code })} />
     ),
     lobby: () => (
       <Lobby players={room.players} roomId={roomId} me={me} isHost={isHost} hostName={room.hostName} mode={shownMode} status={room.status} notify={notify}
-        onSetMode={chooseMode} onStart={startGame} onLeave={() => exitToLanding()} onKick={(name) => send({ action: 'kickPlayer', targetPlayerName: name })} />
+        onSetMode={chooseMode} onStart={startGame} onLeave={leave} onKick={(name) => send({ action: 'kickPlayer', targetPlayerName: name })} />
     ),
     playing: () => (
-      <GamePhase gameState={room} me={me} log={log} submitting={submitting} localLock={localLock} roundResults={roundResults} offline={reconnecting}
-        onGuess={guess} onReact={(reaction) => send({ action: 'reaction', reaction })} onLeave={() => exitToLanding()} />
+      <GamePhase gameState={room} me={me} submitting={submitting} localLock={localLock} roundResults={roundResults} offline={reconnecting}
+        onGuess={guess} onReact={(reaction) => send({ action: 'reaction', reaction })} onLeave={leave} />
     ),
     result: () => (
-      <ResultPhase {...outcome} me={me} isHost={isHost} hostName={room.hostName} mode={room.gameMode} log={log}
+      <ResultPhase {...outcome} room={room} me={me} isHost={isHost} log={log}
         onPlayAgain={() => (isHost ? startGame() : send({ action: 'rematchRequest', playerName: me }))}
-        onBackToRoom={() => (isHost ? send({ action: 'returnToLobby' }) : goTo('lobby'))} onLeave={() => exitToLanding()} />
+        onBackToRoom={() => (isHost ? send({ action: 'returnToLobby' }) : goTo('lobby'))} onLeave={leave} />
     ),
   };
   const screen = phase === 'landing' || room ? phase : 'landing';
@@ -383,7 +394,7 @@ function Game() {
       <Toast toast={toast} onDismiss={() => setToast(null)} />
       {reconnecting && (
         <p role="status" className="fixed inset-x-0 bottom-0 z-50 bg-brass text-dial text-center font-plate font-semibold text-lg py-2" style={{ paddingBottom: 'max(8px, env(safe-area-inset-bottom))' }}>
-          Connection lost. Getting you back in…
+          {phase === 'landing' ? 'Getting you back in…' : 'Connection lost. Getting you back in…'}
         </p>
       )}
       <ReactionLayer reactions={reactions} />
