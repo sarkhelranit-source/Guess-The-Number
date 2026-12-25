@@ -12,6 +12,11 @@ export const REACTIONS = ['laugh', 'wow', 'fire', 'cold', 'clap'];
 export const PLAYING_GRACE = 15_000;
 export const LOBBY_GRACE = 120_000; // long enough to send the invite from another app
 
+// How long everyone waits for a player who is connected but not playing
+export const TURN_LIMIT = 30_000;
+export const MAX_MISSED = 2; // time-outs in a row before the others carry on without them
+const REVEAL_PAUSE = 5_000; // clients show a round's result for this long before anyone can play
+
 /** A broken rule the player should be told about, as opposed to a server fault. */
 export class GameError extends Error {
   constructor(message: string) {
@@ -25,13 +30,22 @@ export const randomTarget = () => Math.floor(Math.random() * 100) + 1;
 const hasGuessed = (room: any, name: string) =>
   Object.prototype.hasOwnProperty.call(room.roundGuesses || {}, name);
 
+/** Whether the clock counts: there is no hurry when nobody else is here to be kept waiting. */
+const isTimed = (room: any) =>
+  room.status === 'playing' && Boolean(room.turnDeadline) && room.players.filter((p: any) => !p.gone).length > 1;
+
+/** Gives whoever must act next their full time. */
+const startClock = (room: any, pause = 0) => { room.turnDeadline = Date.now() + TURN_LIMIT + pause; };
+
 /**
  * Strips secrets (ids, targets, round guesses, safe numbers) before a room is sent to clients.
  * In a duel, `viewer` also gets their own number and the hints they earned; nobody else's are included.
  */
 export const getPublicRoom = (room: any, viewer?: string) => {
   if (!room) return room;
-  const { hostId, roundTarget, roundGuesses, secrets, ranges, version, expiresAt, ...publicRoom } = room;
+  const { hostId, roundTarget, roundGuesses, secrets, ranges, expiresAt, turnDeadline, ...publicRoom } = room;
+  // Time left rather than a time of day, because clients' clocks can be wrong
+  if (isTimed(room)) publicRoom.turnLeft = Math.max(0, turnDeadline - Date.now());
   if (room.gameMode === 'duel') {
     publicRoom.secret = (viewer && secrets?.[viewer]) ?? null;
     publicRoom.ranges = (viewer && ranges?.[viewer]) || {};
@@ -50,7 +64,7 @@ export const getPublicRoom = (room: any, viewer?: string) => {
   }
   if (room.players) {
     publicRoom.players = room.players.map((p: any) => {
-      const { connectionId, sessionId, lastGuessedAt, disconnectedAt, ...publicPlayer } = p;
+      const { connectionId, sessionId, lastGuessedAt, disconnectedAt, missed, ...publicPlayer } = p;
       return publicPlayer;
     });
   }
@@ -77,8 +91,9 @@ export const nextTurnIndex = (players: any[], from: number, out: string[] = []) 
   return (from + 1) % players.length;
 };
 
-const passTurn = (room: any) => {
+const passTurn = (room: any, pause = 0) => {
   room.currentTurnIndex = nextTurnIndex(room.players, room.currentTurnIndex, room.eliminated);
+  startClock(room, pause);
 };
 const randomTurn = (room: any) =>
   nextTurnIndex(room.players, Math.floor(Math.random() * room.players.length) - 1, room.eliminated);
@@ -91,7 +106,11 @@ export const ensureTurn = (room: any) => {
 
 /** Forgets everything the last game left behind. */
 export const clearGame = (room: any) => {
-  for (const key of ['winner', 'crewWon', 'roundTarget', 'range', 'ranges', 'phase', 'secrets', 'heist']) delete room[key];
+  for (const key of ['winner', 'crewWon', 'roundTarget', 'range', 'ranges', 'phase', 'secrets', 'heist', 'turnDeadline']) delete room[key];
+  for (const p of room.players) {
+    delete p.missed;
+    if (!p.isDisconnected) delete p.gone; // was only idle, so they are in the next game
+  }
   room.messages = [];
   room.eliminated = [];
   room.roundGuesses = {};
@@ -101,6 +120,7 @@ export const clearGame = (room: any) => {
 export const startMode = (room: any) => {
   clearGame(room);
   room.currentTurnIndex = randomTurn(room);
+  startClock(room);
   if (room.gameMode === 'duel') {
     room.phase = 'setting';
     room.secrets = {};
@@ -111,10 +131,15 @@ export const startMode = (room: any) => {
   if (room.gameMode === 'heist') room.heist = { safe: 1, safes: HEIST_SAFES, left: HEIST_GUESSES, opened: [] };
 };
 
-/** The copy of a message that one player may see. */
-export const messageFor = (message: any, room: any, name: string) => (
-  message.room && room.gameMode === 'duel' ? { ...message, room: getPublicRoom(room, name) } : message
-);
+/**
+ * The copy of a message that one player may see. Call it after saving: the room carries its saved
+ * version, so clients can ignore an older room that reaches them late.
+ */
+export const messageFor = (message: any, room: any, name: string) => {
+  if (!message.room) return message;
+  const seen = room.gameMode === 'duel' ? getPublicRoom(room, name) : message.room;
+  return { ...message, room: { ...seen, version: room.version } };
+};
 
 const updated = (room: any) => ({ type: 'gameUpdated', room: getPublicRoom(room) });
 
@@ -163,7 +188,7 @@ export const playTrap = (room: any, player: any, num: number): any[] => {
     room.roundTarget = randomTarget();
     room.range = { lo: 1, hi: 100 };
     room.messages = [];
-    passTurn(room);
+    passTurn(room, REVEAL_PAUSE);
   }
   return [{
     type: 'roundEnded',
@@ -205,6 +230,7 @@ export const playHeist = (room: any, player: any, num: number): any[] => {
   if (!ending.length) {
     heist.safe += 1;
     room.roundTarget = randomTarget();
+    startClock(room, REVEAL_PAUSE);
   }
   return [{
     type: 'roundEnded',
@@ -237,13 +263,13 @@ export const playDuel = (room: any, player: any, num: number, targetName: string
   return [updated(room), ...ending];
 };
 
-/** Opens a duel once every player still here has a number. Null while still waiting. */
-export const settleDuelSetup = (room: any): any[] | null => {
+/** Opens a duel once every player still here has a number, or time is up. Null while still waiting. */
+export const settleDuelSetup = (room: any, timeUp = false): any[] | null => {
   if (room.phase !== 'setting') return null;
   const isSet = (p: any) => Object.prototype.hasOwnProperty.call(room.secrets, p.name);
   const missing = room.players.filter((p: any) => !isSet(p));
   const ready = room.players.filter(isSet);
-  if (!ready.length || missing.some((p: any) => !p.gone)) return null;
+  if (!ready.length || (!timeUp && missing.some((p: any) => !p.gone))) return null;
 
   room.eliminated = missing.map((p: any) => p.name);
   room.phase = 'cracking';
@@ -252,7 +278,10 @@ export const settleDuelSetup = (room: any): any[] | null => {
     p.name, Object.fromEntries(ready.filter((r: any) => r !== p).map((r: any) => [r.name, { lo: 1, hi: 100 }])),
   ]));
   const ending = ready.length === 1 ? [finish(room, ready[0].name)] : [];
-  if (!ending.length) room.currentTurnIndex = randomTurn(room);
+  if (!ending.length) {
+    room.currentTurnIndex = randomTurn(room);
+    startClock(room);
+  }
   return [updated(room), ...ending];
 };
 
@@ -268,7 +297,7 @@ const settleAfterGone = (room: any): any[] => {
 /** Hands the host role on, but only once the host is gone for good. */
 const ensureHost = (room: any) => {
   const host = room.players.find((p: any) => p.connectionId === room.hostId);
-  const next = room.players.find((p: any) => !p.isDisconnected);
+  const next = room.players.find((p: any) => !p.isDisconnected && !p.gone);
   if ((!host || host.gone) && next) room.hostId = next.connectionId;
 };
 
@@ -302,8 +331,49 @@ export const settleAway = (room: any): any[] | null => {
   return late.length ? giveUpOn(room, late) : null;
 };
 
-/** Puts a player back in their seat on a new connection. */
+/** Moves the game on if whoever it is waiting for has run out of time. Null if nobody has. */
+export const settleClock = (room: any): any[] | null => {
+  if (!isTimed(room) || Date.now() < room.turnDeadline) return null;
+  const active = room.players.filter((p: any) => !p.gone && !room.eliminated.includes(p.name));
+  const miss = (late: any[]) => {
+    late.forEach((p) => { p.missed = (p.missed || 0) + 1; });
+    return { type: 'timeUp', players: late.map((p) => p.name) };
+  };
+  const end = (winner: string) => {
+    const ending = finish(room, winner);
+    return [updated(room), ending];
+  };
+
+  if (room.gameMode === 'elimination' || room.phase === 'setting') {
+    const entered = room.phase === 'setting' ? room.secrets : room.roundGuesses;
+    const notice = miss(active.filter((p: any) => !Object.prototype.hasOwnProperty.call(entered, p.name)));
+    const settled = room.phase === 'setting' ? settleDuelSetup(room, true) : settleEliminationRound(room, true);
+    if (settled) return [notice, ...settled];
+    // Nobody entered anything, so nobody can be singled out: try again, but not forever
+    if (active.every((p: any) => p.missed >= MAX_MISSED)) return [notice, ...end('No one')];
+    startClock(room);
+    return [notice, updated(room)];
+  }
+
+  if (!active.length) return end('No one');
+  const holder = room.players[room.currentTurnIndex];
+  if (!active.includes(holder)) {
+    passTurn(room);
+    return [updated(room)];
+  }
+  const notice = miss([holder]);
+  if (holder.missed < MAX_MISSED) {
+    passTurn(room);
+    return [notice, updated(room)];
+  }
+  // With no rival left to play on, they have outlasted everyone
+  return [notice, ...(active.length === 1 ? end(holder.name) : giveUpOn(room, [holder]))];
+};
+
+/** Puts a player back in their seat on a new connection, or on the same one if they were only idle. */
 export const returnPlayer = (room: any, player: any, connectionId: string) => {
+  // No clock was being kept while they were away, so don't hold the old one against anyone
+  const stale = room.status === 'playing' && (!isTimed(room) || Date.now() >= room.turnDeadline);
   if (room.hostId === player.connectionId) room.hostId = connectionId;
   player.connectionId = connectionId;
   player.isDisconnected = false;
@@ -311,20 +381,21 @@ export const returnPlayer = (room: any, player: any, connectionId: string) => {
   delete player.disconnectedAt;
   ensureHost(room);
   if (room.status === 'playing' && room.gameMode !== 'elimination') ensureTurn(room);
+  if (stale) startClock(room);
 };
 
 /**
- * Resolves the elimination round if nobody still here has to guess.
+ * Resolves the elimination round if nobody still here has to guess, or time is up.
  * Mutates the room and returns the messages to broadcast, or null if still waiting.
  */
-export const settleEliminationRound = (room: any): any[] | null => {
+export const settleEliminationRound = (room: any, timeUp = false): any[] | null => {
   if (!room.eliminated) room.eliminated = [];
   if (!room.roundGuesses) room.roundGuesses = {};
 
   const active = room.players.filter((p: any) => !room.eliminated.includes(p.name));
   const guessers = active.filter((p: any) => hasGuessed(room, p.name));
   const missing = active.filter((p: any) => !hasGuessed(room, p.name));
-  if (guessers.length === 0 || missing.some((p: any) => !p.gone)) return null;
+  if (guessers.length === 0 || (!timeUp && missing.some((p: any) => !p.gone))) return null;
 
   const target = room.roundTarget;
   const guesses = guessers.map((p: any) => ({
@@ -348,6 +419,7 @@ export const settleEliminationRound = (room: any): any[] | null => {
     room.winner = remaining.length === 1 ? remaining[0].name : 'No one';
   } else {
     room.roundTarget = randomTarget();
+    startClock(room, REVEAL_PAUSE);
   }
   room.roundGuesses = {};
 

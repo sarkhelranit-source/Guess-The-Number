@@ -7,6 +7,7 @@ import RangeStrip from './ui/RangeStrip';
 import ConfirmButton from './ui/ConfirmButton';
 import SoundToggle from './ui/SoundToggle';
 import { PlayerTag } from './ui/Nameplate';
+import Countdown from './ui/Countdown';
 import { ReactionButton } from './ui/Reactions';
 import { DialIcon, Down, Exit, Pad, Up } from './ui/icons';
 import { HEATS, typeDigit } from '../lib/guesses';
@@ -84,7 +85,8 @@ function News({ last, me }) {
 }
 
 /** The latest news, big enough to read at a glance. */
-function Hint({ mode, setting, last, me, turnName, myTurn, locked, waitingFor, out, aim, alone, range }) {
+function Hint({ mode, setting, last, me, turnName, myTurn, locked, waitingFor, out, gone, aim, alone, range }) {
+  if (gone) return 'You ran out of time twice, so the others are playing on.';
   if (setting || mode === 'elimination') {
     if (out) return "You're out. Watch how it ends.";
     if (locked) return waitingFor.length ? `Locked in. Waiting for ${names(waitingFor)}.` : 'Locked in.';
@@ -101,7 +103,7 @@ function Hint({ mode, setting, last, me, turnName, myTurn, locked, waitingFor, o
   return <><News last={last} me={me} /> {next}</>;
 }
 
-export default function GamePhase({ gameState, me, submitting, localLock, roundResults, offline, onGuess, onReact, onLeave }) {
+export default function GamePhase({ gameState, me, submitting, localLock, roundResults, offline, turnEnds, onGuess, onReturn, onReact, onLeave }) {
   const mode = gameState.gameMode;
   const [value, setValue] = useState(50);
   const live = useRef(50); // the same number, readable before the next render (fast typing, then Enter)
@@ -114,6 +116,7 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
   const locking = setting || mode === 'elimination'; // all at once, rather than in turns
   const outNames = gameState.eliminated || [];
   const out = outNames.includes(me);
+  const gone = !out && Boolean(players.find((p) => p.name === me)?.gone); // idle for too long
   const locked = locking && (localLock || lockedPlayers.includes(me));
   const turnName = locking ? null : players[gameState.currentTurnIndex]?.name;
   const myTurn = locking ? !out && !locked : turnName === me;
@@ -194,7 +197,7 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
     try { localStorage.setItem('gtn_pad', next); } catch { /* storage blocked */ }
   };
 
-  const action = out ? 'Out' : locked ? 'Locked in' : !myTurn ? 'Wait' : submitting ? 'Trying…'
+  const action = out ? 'Out' : gone ? "I'm back" : locked ? 'Locked in' : !myTurn ? 'Wait' : submitting ? 'Trying…'
     : value !== null && !inRange ? (lo === hi ? `Only ${lo}` : `${lo} to ${hi}`) : `${setting ? 'Lock in' : 'Try'} ${value ?? ''}`;
   const lockFor = (p) => (!locking ? undefined : p.name === me ? locked : lockedPlayers.includes(p.name));
   const noteFor = (p) => {
@@ -211,6 +214,7 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
           <h1 className="text-2xl lg:text-4xl leading-none">{modeById(mode).name}</h1>
           {heist && <p className="font-plate font-semibold text-base lg:text-xl leading-none mt-1 whitespace-nowrap">Safe {heist.safe}/{heist.safes}, {heist.left} {heist.left === 1 ? 'guess' : 'guesses'} left</p>}
         </div>
+        <Countdown ends={turnEnds} mine={myTurn} />
         <ReactionButton onReact={onReact} />
         <SoundToggle />
         <ConfirmButton className="btn-quiet btn-icon" armedClassName="!w-auto !px-3 !bg-alarm-light !text-dial" confirm="Leave?" aria-label="Leave game" onConfirm={onLeave}><Exit /></ConfirmButton>
@@ -218,7 +222,7 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
 
       <ul className={`area-players flex gap-2 overflow-x-auto no-scrollbar lg:flex-wrap lg:overflow-visible ${cracking ? 'gap-3 p-1' : 'pb-0.5'}`} aria-label="Players">
         {(cracking ? [...players].sort((a, b) => (a.name === me) - (b.name === me)) : players).map((p) => ( // rivals first, to tap
-          <PlayerTag key={p.name} name={p.name} isMe={p.name === me} away={p.isDisconnected} turn={p.name === turnName} out={outNames.includes(p.name)}
+          <PlayerTag key={p.name} name={p.name} isMe={p.name === me} away={p.isDisconnected || p.gone} turn={p.name === turnName} out={outNames.includes(p.name)}
             lock={lockFor(p)} note={noteFor(p)} aimed={p.name === aim}
             onAim={cracking && rivals.includes(p) ? () => { playClick(); setPicked(p.name); } : undefined} />
         ))}
@@ -230,7 +234,7 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
       <div className="area-hint min-h-[2.75rem] flex flex-col justify-center gap-2 min-w-0">
         <p className="font-plate font-semibold text-xl lg:text-2xl leading-tight" aria-live="polite">
           <Hint mode={mode} setting={setting} last={last} me={me} turnName={turnName} myTurn={myTurn} locked={locked} waitingFor={waitingFor}
-            out={out} aim={aim} alone={!present.length} range={{ lo, hi }} />
+            out={out} gone={gone} aim={aim} alone={!present.length} range={{ lo, hi }} />
         </p>
         {earlier.length > 0 && (
           <ol className="game-tape flex gap-3 overflow-x-auto no-scrollbar font-plate font-semibold text-base leading-none" aria-label="Earlier guesses, newest first">
@@ -250,9 +254,9 @@ export default function GamePhase({ gameState, me, submitting, localLock, roundR
 
       <div className="area-act flex gap-2 pb-1">
         <button type="button" className="btn btn-quiet pad-toggle !w-14 !px-0 min-h-[56px]" aria-label={pad === 'dial' ? 'Use keypad' : 'Use dial'} onClick={swapPad}>{pad === 'dial' ? <Pad /> : <DialIcon />}</button>
-        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One lower" disabled={blocked || value === lo} onClick={() => { playClick(); nudge(-1); }}>−1</button>
-        <button type="button" className="btn btn-brass flex-1 min-h-[56px] !px-2 !text-2xl" disabled={!ready || !inRange} onClick={submit}>{action}</button>
-        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One higher" disabled={blocked || value === hi} onClick={() => { playClick(); nudge(1); }}>+1</button>
+        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One lower" disabled={blocked || (value !== null && value <= lo)} onClick={() => { playClick(); nudge(-1); }}>−1</button>
+        <button type="button" className="btn btn-brass flex-1 min-h-[56px] !px-2 !text-2xl" disabled={gone ? offline : !ready || !inRange} onClick={gone ? onReturn : submit}>{action}</button>
+        <button type="button" className="btn btn-steel !px-0 w-14 min-h-[56px] flex-none" aria-label="One higher" disabled={blocked || (value !== null && value >= hi)} onClick={() => { playClick(); nudge(1); }}>+1</button>
       </div>
 
       <AnimatePresence>{roundResults && <RoundReveal key="reveal" results={roundResults} me={me} />}</AnimatePresence>

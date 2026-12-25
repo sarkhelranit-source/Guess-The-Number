@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { createLocalBackend } from '../../scripts/local-backend.mjs';
+import { isOutdated } from '../../src/lib/rooms.js';
 
 let inbox = {};
 const backend = await createLocalBackend((id, data) => { (inbox[id] ??= []).push(JSON.parse(data)); return true; });
@@ -207,6 +208,26 @@ test('duel: a drop-out without a number is out, one with a number can still be c
   assert.equal(last('a', 'gameOver').winner, 'Ana');
 });
 
+test('duel: kicking the last player without a number starts the cracking', async () => {
+  const { roomId } = await setup('duel');
+  const kick = (name) => send('a', { action: 'kickPlayer', roomId, targetPlayerName: name });
+  await lockIn(roomId, 'a', 50);
+  await lockIn(roomId, 'b', 60);
+  await kick('Cy');
+  assert.equal(room(roomId).phase, 'cracking');
+  assert.deepEqual([last('b', 'gameUpdated').room.phase, last('b', 'gameUpdated').room.secret], ['cracking', 60]);
+  assert.equal(last('c', 'kicked').type, 'kicked');
+
+  // Still waiting on someone else: nothing starts early
+  const waiting = await setup('duel');
+  await lockIn(waiting.roomId, 'a', 50);
+  await send('a', { action: 'kickPlayer', roomId: waiting.roomId, targetPlayerName: 'Cy' });
+  assert.equal(room(waiting.roomId).phase, 'setting');
+  // Nobody left to face: the only player with a number wins
+  await send('a', { action: 'kickPlayer', roomId: waiting.roomId, targetPlayerName: 'Ben' });
+  assert.equal(last('a', 'gameOver').winner, 'Ana');
+});
+
 test('duel: only the owner gets their number back after a reconnect', async () => {
   const { roomId } = await setup('duel', ['a', 'b']);
   await lockIn(roomId, 'a', 37); await lockIn(roomId, 'b', 64);
@@ -368,4 +389,132 @@ test('saving: overlapping events never undo each other', async () => {
   const { players, roundGuesses } = room(roomId);
   assert.deepEqual(roundGuesses, { Ana: 50, Ben: 45 });
   assert.deepEqual([players[2].connectionId, players[2].isDisconnected], ['c2', false]);
+});
+
+/** Runs the clock out, as noticed by a player who is still here. */
+async function timeOut(roomId, witness = 'a') {
+  room(roomId).turnDeadline = Date.now() - 1;
+  await send(witness, { action: 'checkAway', roomId });
+}
+
+test('clock: asking early changes nothing, and everyone asking at once skips one turn', async () => {
+  for (const mode of ['trap', 'heist']) {
+    const { roomId } = await setup(mode);
+    rig(roomId, 1);
+    await send('a', { action: 'checkAway', roomId });
+    assert.equal(room(roomId).currentTurnIndex, 1);
+    room(roomId).turnDeadline = Date.now() - 1;
+    await Promise.all(['a', 'b', 'c'].map((id) => send(id, { action: 'checkAway', roomId })));
+    assert.equal(room(roomId).currentTurnIndex, 2, mode);
+    assert.deepEqual(last('a', 'timeUp').players, ['Ben']);
+    const pub = last('a', 'gameUpdated').room;
+    assert.ok(pub.turnLeft > 29_000 && pub.turnLeft <= 30_000);
+    assert.ok(!/turnDeadline|"missed"/.test(JSON.stringify(inbox)));
+  }
+});
+
+test('clock: a guess restarts it and forgives earlier misses', async () => {
+  const { roomId, guess } = await setup('trap');
+  rig(roomId, 1, 50);
+  await timeOut(roomId);
+  rig(roomId, 1).turnDeadline = Date.now() + 5;
+  await guess('b', 10);
+  assert.ok(room(roomId).turnDeadline > Date.now() + 29_000);
+  rig(roomId, 1);
+  await timeOut(roomId);
+  assert.ok(!room(roomId).players[1].gone);
+});
+
+test('clock: two misses in a row and the others play on, until the player says they are back', async () => {
+  const { roomId } = await setup('trap');
+  rig(roomId, 0, 50);
+  await timeOut(roomId, 'b');
+  rig(roomId, 0);
+  await timeOut(roomId, 'b');
+  assert.deepEqual([room(roomId).players[0].gone, room(roomId).currentTurnIndex, room(roomId).hostId], [true, 1, 'b']);
+  assert.equal(last('a', 'gameUpdated').room.players[0].gone, true); // still connected, so still told
+  await send('a', { action: 'reconnect', roomId, sessionId: 's-a' });
+  assert.equal(last('b', 'gameUpdated').room.players[0].gone, undefined);
+  assert.equal(room(roomId).currentTurnIndex, 1);
+});
+
+test('clock: an idle player who is still connected is in the next game', async () => {
+  const { roomId, guess } = await setup('trap', ['a', 'b']);
+  for (let i = 0; i < 2; i++) { rig(roomId, 1, 50); await timeOut(roomId); }
+  assert.equal(room(roomId).players[1].gone, true);
+  assert.equal(last('a', 'gameUpdated').room.turnLeft, undefined); // nobody left to keep waiting
+  await guess('a', 10);
+  assert.equal(last('b', 'gameOver').winner, 'Ana');
+  await send('a', { action: 'returnToLobby', roomId });
+  assert.deepEqual(last('b', 'returnedToLobby').room.players.map((p) => [p.name, p.gone]), [['Ana', undefined], ['Ben', undefined]]);
+});
+
+test('clock: with rivals out, the idle last player wins rather than stalling', async () => {
+  const { roomId } = await setup('trap');
+  rig(roomId, 1).eliminated = ['Ana'];
+  await vanish(roomId, 'c');
+  await timeOut(roomId);
+  assert.equal(room(roomId).currentTurnIndex, 1);
+  await timeOut(roomId);
+  assert.equal(last('a', 'gameOver').winner, 'Ben');
+});
+
+test('clock: duel setup puts out whoever set no number, and cracking turns are timed', async () => {
+  const { roomId } = await setup('duel');
+  await lockIn(roomId, 'a', 37); await lockIn(roomId, 'b', 64);
+  await timeOut(roomId);
+  assert.deepEqual([room(roomId).phase, room(roomId).eliminated, last('c', 'timeUp').players], ['cracking', ['Cy'], ['Cy']]);
+  rig(roomId, 0);
+  await timeOut(roomId, 'b');
+  assert.equal(room(roomId).currentTurnIndex, 1);
+});
+
+test('clock: elimination puts out whoever did not guess, and the reveal is not on the clock', async () => {
+  const { roomId, guess } = await setup('elimination');
+  room(roomId).roundTarget = 50;
+  await guess('a', 50); await guess('b', 50);
+  await timeOut(roomId);
+  assert.deepEqual(last('a', 'roundEnded').roundResults.eliminated, ['Cy']);
+  assert.ok(room(roomId).turnDeadline > Date.now() + 34_000);
+});
+
+test('clock: if nobody enters anything they get one more try, then the game ends', async () => {
+  for (const mode of ['duel', 'elimination']) {
+    const { roomId } = await setup(mode);
+    await timeOut(roomId);
+    assert.deepEqual([room(roomId).status, room(roomId).eliminated], ['playing', []], mode);
+    await timeOut(roomId);
+    assert.deepEqual([room(roomId).status, last('b', 'gameOver').winner], ['finished', 'No one'], mode);
+  }
+});
+
+test('clock: a lone player is never timed, and a returning friend starts it fresh', async () => {
+  const solo = await setup('heist', ['a']);
+  await timeOut(solo.roomId);
+  assert.equal(room(solo.roomId).players[0].missed, undefined);
+  const { roomId } = await setup('heist', ['a', 'b']);
+  await vanish(roomId, 'b');
+  room(roomId).turnDeadline = 1;
+  await reload(roomId, 'b');
+  assert.ok(room(roomId).turnDeadline > Date.now() + 29_000);
+});
+
+test('order: every room sent carries its saved version, so a late one can be ignored', async () => {
+  const { roomId } = await setup('duel');
+  await Promise.all([lockIn(roomId, 'a', 37), lockIn(roomId, 'b', 64), lockIn(roomId, 'c', 91)]);
+  const sent = inbox.a.filter((m) => m.type === 'gameUpdated').map((m) => m.room);
+  const cracking = sent.find((r) => r.phase === 'cracking');
+  const setting = sent.filter((r) => r.phase === 'setting');
+  assert.equal(cracking.version, room(roomId).version);
+  assert.equal(setting.length, 2);
+  assert.ok(setting.every((r) => isOutdated(r, cracking) && !isOutdated(cracking, r)));
+  assert.ok(!isOutdated(cracking, cracking)); // one save can send several messages
+
+  const trap = await setup('trap');
+  rig(trap.roomId, 0, 50);
+  await trap.guess('a', 10);
+  assert.equal(last('b', 'gameUpdated').room.version, room(trap.roomId).version);
+  await backend.disconnect('c');
+  assert.equal(last('b', 'gameUpdated').room.version, room(trap.roomId).version);
+  assert.ok(!isOutdated({ roomId: 'NEW', version: 1 }, cracking));
 });

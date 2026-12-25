@@ -14,6 +14,7 @@ A real-time, browser-based multiplayer number guessing game powered by **React**
 - **Invite Links** — Share `?room=ABCD` links that open the join screen with the code filled in.
 - **Reactions & Recaps** — Quick in-game reactions, and a replay of how the number was closed in on.
 - **Reload-Proof Games** — Refreshing or switching apps keeps your seat, turn, host role, and secrets for 15 seconds in a game (2 minutes in the lobby). After that the others carry on without you, and you can still come back.
+- **Turn Clock** — Everyone gets 30 seconds to play. Run out and your turn is skipped; twice in a row and the others carry on without you until you tap **I'm back**. In Elimination, or while setting a Vault Duel number, running out puts you out.
 - **Lobby System** — Host controls for mode selection, in-lobby rules modals, and player management.
 - **Rematch & Replay** — Play again instantly or return to the lobby to switch modes.
 
@@ -39,7 +40,7 @@ A real-time, browser-based multiplayer number guessing game powered by **React**
 | ❄️ **Freezing** | 51 or more |
 
 ### 💀 Elimination
-Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated (as is anyone who disconnected without guessing). Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
+Each round, every player makes **one blind guess** — no hints during the round. Once everyone locks in, the target number is revealed. The player whose guess was **furthest** from the target is eliminated (as is anyone who disconnected or ran out of time without guessing). Rounds repeat until only one survivor remains, crowned with a cinematic 3-second countdown animation.
 
 ---
 

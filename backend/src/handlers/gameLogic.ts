@@ -3,7 +3,7 @@ import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
 import {
   DEFAULT_MODE, GAME_MODES, GameError, MIN_PLAYERS, REACTIONS, clearGame, getPublicRoom, messageFor,
-  playDuel, playHeist, playTrap, removePlayer, returnPlayer, settleAway, settleDuelSetup, settleEliminationRound, startMode,
+  playDuel, playHeist, playTrap, removePlayer, returnPlayer, settleAway, settleClock, settleDuelSetup, settleEliminationRound, startMode,
 } from '../lib/room';
 import { CONNECTIONS_TABLE, docClient, loadRoom, retryOnConflict, saveRoom } from '../lib/store';
 
@@ -21,7 +21,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
   const apiGateway = new ApiGatewayManagementApiClient({ endpoint });
 
   if (!event.body) return { statusCode: 400, body: 'Missing body' };
-  
+
   // Security: Prevent DDoS and memory bloat from massive payloads
   if (event.body.length > 2000) {
     return { statusCode: 413, body: 'Payload too large' };
@@ -30,7 +30,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
   let payload;
   try {
     payload = JSON.parse(event.body);
-  } catch(e) {
+  } catch (e) {
     return { statusCode: 400, body: 'Invalid JSON' };
   }
 
@@ -69,7 +69,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         ConnectionId: connId,
         Data: Buffer.from(JSON.stringify(data))
       }));
-    } catch(e: any) {
+    } catch (e: any) {
       if (e.$metadata?.httpStatusCode === 410) {
         // connection is stale
       } else {
@@ -101,7 +101,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         messages: [],
       };
       await saveRoom(newRoom, true);
-      
+
       await docClient.send(new UpdateCommand({
         TableName: CONNECTIONS_TABLE,
         Key: { connectionId },
@@ -162,7 +162,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
 
       // Notify the reconnected player of current game state
       await sendMessage(connectionId!, { type: 'gameUpdated', room: getPublicRoom(room, player.name) });
-      
+
       // Notify everyone else that the player is back online
       for (const p of room.players) {
         if (!p.isDisconnected && p.connectionId !== connectionId) {
@@ -259,6 +259,8 @@ export const handler: APIGatewayProxyHandler = async (event) => {
 
       // Remove player from the room list
       room.players = room.players.filter((p: any) => p.name !== targetPlayerName);
+      // The duel may have been waiting only for this player's number
+      const messages = settleDuelSetup(room) || [];
 
       // Save room changes
       await saveRoom(room);
@@ -285,6 +287,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
           await sendMessage(p.connectionId, { type: 'playerLeft', room: getPublicRoom(room), leftPlayer: targetPlayerName });
         }
       }
+      await broadcast(room, messages);
 
     } else if (action === 'rematchRequest') {
       const room = await loadRoom(roomId);
@@ -305,6 +308,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       }
 
       room.secrets[player.name] = secret;
+      delete player.missed;
       const messages = settleDuelSetup(room) || [{ type: 'gameUpdated', room: getPublicRoom(room) }];
       await saveRoom(room);
       await broadcast(room, messages);
@@ -318,11 +322,11 @@ export const handler: APIGatewayProxyHandler = async (event) => {
       await broadcast(room, messages);
 
     } else if (action === 'checkAway') {
-      // Clients ask this while someone is missing, because nothing on the server runs on a timer
+      // Clients ask this while someone is missing or out of time, because nothing on the server runs on a timer
       const room = await loadRoom(roomId);
       if (!room?.players.some((p: any) => p.connectionId === connectionId)) return { statusCode: 200, body: 'Not in room' };
-      const messages = settleAway(room);
-      if (messages) {
+      const messages = [...(settleAway(room) || []), ...(settleClock(room) || [])];
+      if (messages.length) {
         await saveRoom(room);
         await broadcast(room, messages);
       }
@@ -340,6 +344,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         throw new GameError('Slow down! You are guessing too fast.');
       }
       player.lastGuessedAt = now;
+      delete player.missed;
       const num = readNumber(guess);
 
       let messages: any[];
@@ -369,6 +374,6 @@ export const handler: APIGatewayProxyHandler = async (event) => {
     console.error('Logic error:', error);
     const clientMessage = error.name === 'GameError' ? error.message : 'An unexpected server error occurred.';
     await sendMessage(connectionId!, { type: 'error', message: clientMessage });
-    return { statusCode: 200, body: 'Error processed' }; 
+    return { statusCode: 200, body: 'Error processed' };
   }
 };

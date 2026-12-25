@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, MotionConfig } from 'framer-motion';
 import DOMPurify from 'dompurify';
 import LandingPage from './components/LandingPage';
@@ -11,6 +11,7 @@ import { wsService } from './services/websocket';
 import { playPop } from './services/soundManager';
 import { DEFAULT_MODE } from './lib/modes';
 import { codeFromUrl } from './lib/invite';
+import { isOutdated } from './lib/rooms';
 
 const WS_URL = import.meta.env.VITE_WS_URL;
 if (!WS_URL) console.error('CRITICAL: VITE_WS_URL is not defined in environment variables!');
@@ -21,6 +22,7 @@ const RETRY_DELAYS = [0, 1000, 2000, 4000, 8000, 8000];
 const REPLY_TIMEOUT = 3000;
 const JOIN_TIMEOUT = 10000;
 const AWAY_CHECK = 5000;
+const LATE_GUESS = 1000; // a guess sent on the last second gets this long to arrive
 // The only answers to a reconnect that mean the seat is really lost
 const SEAT_LOST = ['Room not found', 'Player not found in room', 'Game already started', 'Name already taken in this room'];
 
@@ -97,6 +99,14 @@ function Game() {
   const goTo = useCallback((next) => {
     now.current.phase = next;
     setPhase(next);
+  }, []);
+
+  // Updates can arrive out of order, so an older room never replaces a newer one. False if it was older
+  const applyRoom = useCallback((next) => {
+    if (isOutdated(next, now.current.room)) return false;
+    now.current.room = next;
+    setRoom(next);
+    return true;
   }, []);
 
   const saveSession = useCallback((next) => {
@@ -211,7 +221,7 @@ function Game() {
       cancel('join');
       const wasReconnecting = reconnected();
       setBusy(false);
-      setRoom(data.room);
+      applyRoom(data.room);
       if (now.current.phase === 'landing' || wasReconnecting) {
         saveSession({ ...now.current.session, roomId: data.room.roomId });
         setInvite('');
@@ -226,16 +236,16 @@ function Game() {
       gameStarted: ({ room: next }) => {
         resetGame();
         setMode('');
-        setRoom(next);
+        applyRoom(next);
         goTo('playing');
       },
 
       gameUpdated: ({ room: next }) => {
         const previous = now.current.room;
+        if (!applyRoom(next)) return;
         const wasReconnecting = reconnected();
         const left = previous && next.players.find((p) => p.gone && previous.players.some((old) => old.name === p.name && !old.gone));
-        if (left && !wasReconnecting) notify(`${clean(left.name)} has gone`);
-        setRoom(next);
+        if (left && !wasReconnecting && left.name !== now.current.session?.nickname) notify(`${clean(left.name)} has gone`);
 
         if (wasReconnecting) {
           const saved = read(LOG_KEY);
@@ -258,7 +268,7 @@ function Game() {
         pendingGuess.current = null;
         settled();
         setLocalLock(false);
-        setRoom(next);
+        applyRoom(next);
         setRoundResults(results);
         setLog((prev) => [...prev, results]);
         later('round', () => setRoundResults(null), 4800);
@@ -273,13 +283,19 @@ function Game() {
 
       returnedToLobby: ({ room: next }) => {
         resetGame();
-        setRoom(next);
+        applyRoom(next);
         goTo('lobby');
       },
 
       playerLeft: ({ room: next, leftPlayer }) => {
-        setRoom(next);
+        applyRoom(next);
         notify(`${clean(leftPlayer)} was removed`);
+      },
+
+      timeUp: ({ players }) => {
+        if (!players.length) return;
+        const mine = players.includes(now.current.session?.nickname);
+        notify(mine ? 'You ran out of time' : players.length > 1 ? `${players.length} players ran out of time` : `${clean(players[0])} ran out of time`);
       },
 
       rematchRequested: ({ playerName }) => notify(`${clean(playerName)} wants a rematch`),
@@ -322,7 +338,7 @@ function Game() {
     };
     const offs = Object.entries(handlers).map(([type, fn]) => wsService.on(type, fn));
     return () => offs.forEach((off) => off());
-  }, [cancel, exitToLanding, goTo, later, notify, reconnected, resetGame, saveSession, settled]);
+  }, [applyRoom, cancel, exitToLanding, goTo, later, notify, reconnected, resetGame, saveSession, settled]);
 
   // Someone is missing: keep asking the server whether their time is up
   const missing = Boolean(room?.players.some((p) => p.isDisconnected && !p.gone));
@@ -331,6 +347,19 @@ function Game() {
     const timer = setInterval(() => wsService.send({ action: 'checkAway', roomId: now.current.session?.roomId }), AWAY_CHECK);
     return () => clearInterval(timer);
   }, [missing]);
+
+  // The same goes for a player who is here but not playing. Every room message restarts this
+  const turnEnds = useMemo(() => (room?.status === 'playing' && room.turnLeft !== undefined ? Date.now() + room.turnLeft : null), [room]);
+  useEffect(() => {
+    if (turnEnds === null) return undefined;
+    let timer;
+    const ask = () => {
+      wsService.send({ action: 'checkAway', roomId: now.current.session?.roomId });
+      timer = setTimeout(ask, AWAY_CHECK);
+    };
+    timer = setTimeout(ask, Math.max(0, turnEnds - Date.now()) + LATE_GUESS);
+    return () => clearTimeout(timer);
+  }, [turnEnds]);
 
   // ── Player actions ──────────────────────────────
   const me = session?.nickname || '';
@@ -378,7 +407,8 @@ function Game() {
         onSetMode={chooseMode} onStart={startGame} onLeave={leave} onKick={(name) => send({ action: 'kickPlayer', targetPlayerName: name })} />
     ),
     playing: () => (
-      <GamePhase gameState={room} me={me} submitting={submitting} localLock={localLock} roundResults={roundResults} offline={reconnecting}
+      <GamePhase gameState={room} me={me} submitting={submitting} localLock={localLock} roundResults={roundResults} offline={reconnecting} turnEnds={turnEnds}
+        onReturn={() => send({ action: 'reconnect', sessionId: session.sessionId })}
         onGuess={guess} onReact={(reaction) => send({ action: 'reaction', reaction })} onLeave={leave} />
     ),
     result: () => (

@@ -16,7 +16,7 @@ function verdict({ gameMode: mode, heist, crewWon }, winner, won) {
     if (crewWon) return [`All ${safes} safes cracked`, left ? `The crew had ${count(left, 'guess', 'guesses')} to spare.` : 'The crew did it on the very last guess.'];
     return ['Out of guesses', opened.length ? `The crew opened ${opened.length} of ${safes} safes.` : 'The crew never got a safe open.'];
   }
-  if (winner === 'No one') return ['Nobody made it', 'The last players went out together.'];
+  if (winner === 'No one') return ['Nobody made it', 'Time ran out with no one playing.'];
   if (mode === 'trap') return won ? ['You never set off the alarm', 'You are the last one left.'] : [`${winner} never set off the alarm`, 'They are the last one left.'];
   if (mode === 'duel') return won ? ['Your safe held', 'Yours is the last one still shut.'] : [`${winner}'s safe held`, 'Theirs is the last one still shut.'];
   return won ? ['You outlasted them all', 'Every round, someone else was further off.'] : [`${winner} is the last one left`, 'Everyone else was too far off.'];
