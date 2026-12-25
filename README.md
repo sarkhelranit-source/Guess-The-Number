@@ -1,4 +1,4 @@
-# 🎯 Guess The Number — Real-Time Multiplayer
+# 🎯 Crack the Safe — Real-Time Multiplayer
 
 A real-time, browser-based multiplayer number guessing game powered by **React**, **AWS WebSockets**, and a fully **serverless backend**. Create a room, share the code with friends, and compete across four unique game modes — all from your browser, no sign-up required.
 
@@ -9,7 +9,7 @@ A real-time, browser-based multiplayer number guessing game powered by **React**
 - **Instant Multiplayer** — Create or join rooms using a 4-letter code. No accounts, no friction.
 - **4 Game Modes** — Silent Alarm, Vault Duel, Heist Crew (co-op), and Elimination, each with distinct mechanics.
 - **Real-Time WebSockets** — Bidirectional communication via AWS API Gateway WebSocket API.
-- **Crack-the-Safe UI** — A working combination dial with 100 positions, a live 1–100 range strip, sliding bolts, and a vault door that swings open on the number.
+- **Safe-cracking UI** — A working combination dial with 100 positions, a live 1–100 range strip, sliding bolts, and a vault door that swings open on the number.
 - **Built for Phones** — Spin the dial or use the built-in keypad (no system keyboard), with vibration on Android and layouts for small, tall, and landscape screens.
 - **Invite Links** — Share `?room=ABCD` links that open the join screen with the code filled in.
 - **Reactions & Recaps** — Quick in-game reactions, and a replay of how the number was closed in on.

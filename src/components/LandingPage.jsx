@@ -51,7 +51,7 @@ export default function LandingPage({ onCreateRoom, onJoinRoom, inviteCode, busy
       </div>
 
       <div className="landing-panel">
-        <h1 className="text-[2.6rem] min-[360px]:text-5xl min-[400px]:text-6xl lg:text-8xl leading-[0.9]">Guess The Number</h1>
+        <h1 className="text-[2.6rem] min-[360px]:text-5xl min-[400px]:text-6xl lg:text-8xl leading-[0.9]">Crack the Safe</h1>
         <p className="landing-intro mt-3 mb-6 text-lg lg:text-xl max-w-[34ch]">The safe opens on one number from 1 to 100. Find it before your friends do.</p>
 
         <AnimatePresence mode="wait" initial={false}>

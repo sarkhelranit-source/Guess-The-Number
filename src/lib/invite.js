@@ -34,7 +34,7 @@ export async function shareInvite(roomId) {
   const url = inviteUrl(roomId);
   if (navigator.share) {
     try {
-      await navigator.share({ title: 'Guess The Number', text: `Help me crack the safe. Room code ${roomId}`, url });
+      await navigator.share({ title: 'Crack the Safe', text: `Join my game. Room code ${roomId}`, url });
       return 'shared';
     } catch (e) {
       if (e.name === 'AbortError') return 'cancelled';
